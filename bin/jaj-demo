@@ -1,0 +1,186 @@
+#!/usr/bin/env bash
+# Trade-show HDMI demo for ARK Just a Jetson + SiMa.ai Modalix.
+#
+# Runs SiMa's YOLOv8n MLA pipeline (CVU preprocess → MLA → boxdecode → overlay)
+# on the IMX219 camera or a looping H.264 clip and shows the result on HDMI.
+#
+set -euo pipefail
+
+PREFIX="${JAJ_DEMO_PREFIX:-/opt/ark-jaj-demo}"
+SHARE="$PREFIX/share"
+SIMA="$SHARE/sima"
+MEDIA="$SHARE/media"
+LOG="${JAJ_DEMO_LOG:-/tmp/jaj-demo.log}"
+WIDTH="${JAJ_DEMO_WIDTH:-1280}"
+HEIGHT="${JAJ_DEMO_HEIGHT:-720}"
+MODE="${1:-detect}"
+
+PREPROC="$SIMA/preproc_yolov8n.json"
+MLA_CFG="$SIMA/mla_yolov8n.json"
+BOX_CFG="$SIMA/boxdecode_yolov8n.json"
+RENDER_CFG="$SIMA/render_yolov8n.json"
+LABELS="$SIMA/coco.names"
+ELF="$SIMA/yolo_v8n_stage1_mla.elf"
+VIDEO="${JAJ_DEMO_VIDEO:-$MEDIA/loop.mp4}"
+
+usage() {
+    cat <<EOF
+Usage: jaj-demo [mode]
+
+  detect         (default) SiMa YOLOv8n on live IMX219, HDMI overlay
+  video-detect   SiMa YOLOv8n on the looping sample / promo clip
+  camera         Live camera on HDMI (no MLA, fallback)
+  video          Loop clip on HDMI (hardware decode, no MLA)
+  stop           Kill a running demo
+
+Environment:
+  JAJ_DEMO_VIDEO   Path to an H.264 MP4 (default $MEDIA/loop.mp4)
+  JAJ_DEMO_SINK     ximagesink | xvimagesink | gtksink | fbdevsink
+  JAJ_DEMO_OVERLAY  render (default, SiMa simaairender) | overlay2
+EOF
+}
+
+log() { printf '[jaj-demo] %s\n' "$*" | tee -a "$LOG"; }
+
+die() { log "ERROR: $*"; exit 1; }
+
+setup_display() {
+    if [[ -z "${DISPLAY:-}" ]]; then
+        export DISPLAY=:0
+    fi
+    if [[ -z "${XAUTHORITY:-}" ]]; then
+        if [[ -f /home/sima/.Xauthority ]]; then
+            export XAUTHORITY=/home/sima/.Xauthority
+        elif [[ -f /var/run/lightdm/root/:0 ]]; then
+            export XAUTHORITY=/var/run/lightdm/root/:0
+        fi
+    fi
+}
+
+pick_sink() {
+    if [[ -n "${JAJ_DEMO_SINK:-}" ]]; then
+        echo "$JAJ_DEMO_SINK"
+        return
+    fi
+    # SM768 has no Xv ports — prefer ximagesink / gtksink over xvimagesink.
+    if [[ -n "${DISPLAY:-}" ]] && gst-inspect-1.0 ximagesink >/dev/null 2>&1; then
+        echo "ximagesink force-aspect-ratio=true"
+        return
+    fi
+    if [[ -n "${DISPLAY:-}" ]] && gst-inspect-1.0 gtksink >/dev/null 2>&1; then
+        echo "gtksink"
+        return
+    fi
+    echo "fbdevsink sync=false"
+}
+
+camera_present() {
+    cam -l 2>/dev/null | grep -q 'imx219'
+}
+
+stop_demo() {
+    pkill -f 'jaj-demo-pipeline' 2>/dev/null || true
+    pkill -f 'gst-launch-1.0' 2>/dev/null || true
+    pkill -f 'libcamerasrc' 2>/dev/null || true
+}
+
+require_models() {
+    [[ -f "$ELF" ]] || die "missing $ELF — copy yolo_v8n_stage1_mla.elf into $SIMA (see README)"
+    [[ -f "$PREPROC" && -f "$MLA_CFG" && -f "$BOX_CFG" ]] || die "missing SiMa JSON configs in $SIMA"
+}
+
+# SiMa Palette pipeline from pipeline-multichannel, one 1280x720 NV12
+# stream, HDMI sink instead of OptiView UDP.
+yolo_tail() {
+    local sink="$1"
+    if [[ "${JAJ_DEMO_OVERLAY:-render}" == "render" ]]; then
+        printf '%s' "simaaidecoder name=decoder sima-allocator-type=2 ip-queue-min-buffers=2 ip-queue-max-buffers=4 op-pool-cnt=10 ! video/x-raw,format=NV12,width=$WIDTH,height=$HEIGHT,pixel-aspect-ratio=1/1 ! tee name=t t. ! queue max-size-buffers=4 leaky=downstream ! simaaiprocesscvu name=simaai_preprocess num-buffers=3 config=$PREPROC ! simaaiprocessmla name=simaai_process_mla num-buffers=3 config=$MLA_CFG ! simaaiboxdecode name=simaai_boxdecode config=$BOX_CFG ! application/vnd.simaai.tensor ! render. t. ! queue max-size-buffers=4 leaky=downstream ! render. simaairender name=render config=$RENDER_CFG sima-allocator-type=2 ! videoconvert ! $sink"
+    else
+        printf '%s' "simaaidecoder name=decoder sima-allocator-type=2 ip-queue-min-buffers=2 ip-queue-max-buffers=4 op-pool-cnt=10 ! video/x-raw,format=NV12,width=$WIDTH,height=$HEIGHT,pixel-aspect-ratio=1/1 ! tee name=t t. ! queue max-size-buffers=4 leaky=downstream ! simaaiprocesscvu name=simaai_preprocess num-buffers=3 config=$PREPROC ! simaaiprocessmla name=simaai_process_mla num-buffers=3 config=$MLA_CFG ! simaaiboxdecode name=simaai_boxdecode config=$BOX_CFG ! overlay.sink_application_data t. ! queue max-size-buffers=4 leaky=downstream ! overlay.sink_in_img_src simaai-overlay2 name=overlay render-info=input::decoder,bbox::simaai_boxdecode labels-file=$LABELS ! videoconvert ! $sink"
+    fi
+}
+
+run_gst() {
+    local desc="$1"
+    local pipe="$2"
+    local loop="${3:-0}"
+    log "pipeline: $desc"
+    log "gst-launch-1.0 $pipe"
+    # Word-split the pipeline the same way an interactive gst-launch line would.
+    if [[ "$loop" == "1" ]]; then
+        while true; do
+            # shellcheck disable=SC2086
+            gst-launch-1.0 -e $pipe || { log "gst-launch failed ($?)"; break; }
+            log "clip ended — looping"
+        done
+    else
+        # shellcheck disable=SC2086
+        gst-launch-1.0 -e $pipe
+        local rc=$?
+        [[ $rc -eq 0 ]] || die "gst-launch failed ($rc) — see $LOG"
+    fi
+}
+
+run_video_detect() {
+    require_models
+    [[ -f "$VIDEO" ]] || die "no clip at $VIDEO — drop an H.264 MP4 there or set JAJ_DEMO_VIDEO"
+    local sink tail
+    sink="$(pick_sink)"
+    tail="$(yolo_tail "$sink")"
+    run_gst "YOLOv8n on $VIDEO → HDMI" \
+        "filesrc location=$VIDEO ! qtdemux ! h264parse ! $tail" 1
+}
+
+run_camera_detect() {
+    require_models
+    camera_present || die "IMX219 not listed by cam -l (check cable / ark-jaj.dtbo)"
+    local sink tail
+    sink="$(pick_sink)"
+    tail="$(yolo_tail "$sink")"
+    # Scale + encode so the stream enters the same SiMa decoder the official
+    # Palette pipelines use (sima-allocator-type=2).
+    run_gst "YOLOv8n on IMX219 → HDMI" \
+        "libcamerasrc ! videoconvert ! videoscale ! video/x-raw,format=I420,width=$WIDTH,height=$HEIGHT ! openh264enc bitrate=4000 complexity=0 ! h264parse ! $tail"
+}
+
+run_camera() {
+    camera_present || die "IMX219 not listed by cam -l"
+    local sink
+    sink="$(pick_sink)"
+    run_gst "live IMX219 → HDMI" \
+        "libcamerasrc ! videoconvert ! videoscale ! $sink"
+}
+
+run_video() {
+    [[ -f "$VIDEO" ]] || die "no clip at $VIDEO"
+    local sink
+    sink="$(pick_sink)"
+    run_gst "loop $VIDEO → HDMI (simaaidecoder)" \
+        "filesrc location=$VIDEO ! qtdemux ! h264parse ! simaaidecoder sima-allocator-type=2 ! videoconvert ! $sink" 1
+}
+
+detect_default() {
+    if camera_present; then
+        log "IMX219 present — running live SiMa YOLOv8n overlay"
+        run_camera_detect
+    else
+        log "no camera — running SiMa YOLOv8n on looping clip"
+        run_video_detect
+    fi
+}
+
+mkdir -p "$(dirname "$LOG")"
+: >"$LOG"
+setup_display
+log "mode=$MODE display=${DISPLAY:-none} prefix=$PREFIX"
+
+case "$MODE" in
+    -h|--help|help) usage; exit 0 ;;
+    stop) stop_demo; exit 0 ;;
+    detect) stop_demo || true; detect_default ;;
+    camera-detect|cam-detect) stop_demo || true; run_camera_detect ;;
+    video-detect) stop_demo || true; run_video_detect ;;
+    camera|cam) stop_demo || true; run_camera ;;
+    video) stop_demo || true; run_video ;;
+    *) usage; die "unknown mode: $MODE" ;;
+esac

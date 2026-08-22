@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=JAJ SiMa Video Detect
+Comment=Loop a clip through SiMa.ai YOLOv8n and show boxes on HDMI
+Exec=/opt/ark-jaj-demo/bin/jaj-demo video-detect
+Icon=video-display
+Terminal=true
+StartupNotify=true
+Categories=AudioVideo;Science;

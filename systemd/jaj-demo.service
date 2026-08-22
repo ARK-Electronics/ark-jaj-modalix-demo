@@ -1,0 +1,18 @@
+[Unit]
+Description=ARK JAJ + SiMa.ai HDMI object-detection demo
+After=lightdm.service simaai-appcomplex.service
+Wants=simaai-appcomplex.service
+
+[Service]
+Type=simple
+User=sima
+Environment=DISPLAY=:0
+Environment=XAUTHORITY=/home/sima/.Xauthority
+Environment=JAJ_DEMO_PREFIX=/opt/ark-jaj-demo
+ExecStartPre=/bin/sleep 5
+ExecStart=/opt/ark-jaj-demo/bin/jaj-demo detect
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical.target

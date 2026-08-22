@@ -1,0 +1,8 @@
+# SiMa compiled models and sample clips are installed at deploy time
+share/sima/*.elf
+share/media/*.mp4
+share/media/*.h264
+share/media/*.hevc
+*.mpk
+.DS_Store
+*~

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=JAJ SiMa Demo
+Comment=Live IMX219 object detection on HDMI (SiMa.ai YOLOv8n MLA)
+Exec=/opt/ark-jaj-demo/bin/jaj-demo detect
+Icon=camera-web
+Terminal=true
+StartupNotify=true
+Categories=AudioVideo;Science;
+Keywords=camera;YOLO;SiMa;Modalix;JAJ;
