@@ -62,7 +62,7 @@ echo "==> Video:  ${VIDEO_SRC:-"(none — camera-only until you drop an MP4 on t
 STAGE=/tmp/ark-jaj-demo-stage
 ssh_ "rm -rf $STAGE && mkdir -p $STAGE/share/sima $STAGE/share/media $STAGE/bin $STAGE/desktop $STAGE/systemd $STAGE/lightdm"
 
-scp_ -r "$REPO_DIR/bin/jaj-demo" "$BOARD:$STAGE/bin/"
+scp_ "$REPO_DIR/bin/jaj-demo" "$REPO_DIR/bin/jaj-cam-preview.c" "$BOARD:$STAGE/bin/"
 scp_ "$REPO_DIR/share/sima/"*.json "$REPO_DIR/share/sima/"*.names "$BOARD:$STAGE/share/sima/"
 scp_ "$ELF_SRC" "$BOARD:$STAGE/share/sima/yolo_v8n_stage1_mla.elf"
 [[ -n "$VIDEO_SRC" ]] && scp_ "$VIDEO_SRC" "$BOARD:$STAGE/share/media/loop.mp4"
@@ -74,6 +74,8 @@ ssh_ "echo '$PASSWORD' | sudo -S bash -c '
 set -e
 install -d $REMOTE_OPT/bin $REMOTE_OPT/share/sima $REMOTE_OPT/share/media
 install -m 0755 $STAGE/bin/jaj-demo $REMOTE_OPT/bin/jaj-demo
+gcc -O2 -Wall -o $REMOTE_OPT/bin/jaj-cam-preview $STAGE/bin/jaj-cam-preview.c -lX11
+install -m 0755 $REMOTE_OPT/bin/jaj-cam-preview $REMOTE_OPT/bin/jaj-cam-preview
 install -m 0644 $STAGE/share/sima/* $REMOTE_OPT/share/sima/
 if [ -f $STAGE/share/media/loop.mp4 ]; then
   install -m 0644 $STAGE/share/media/loop.mp4 $REMOTE_OPT/share/media/loop.mp4

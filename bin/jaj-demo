@@ -83,6 +83,7 @@ camera_present() {
 
 stop_demo() {
     killall gst-launch-1.0 2>/dev/null || true
+    killall jaj-cam-preview 2>/dev/null || true
     sleep 0.3
 }
 
@@ -175,20 +176,17 @@ run_video_detect() {
 }
 
 run_camera_detect() {
-    require_models
-    camera_present || die "IMX219 not listed by cam -l (check cable / ark-jaj.dtbo)"
-    local sink
-    sink="$(pick_sink)"
-    run_gst "YOLOv8n on IMX219 → HDMI (preview always on; MLA async)" \
-        "$(yolo_camera_pipe "$sink")"
+    # SiMa ISP NV12 is currently Y-plane + zero chroma (green split). Show a
+    # real picture from CSI RAW10 instead; MLA overlay can return once ISP is fixed.
+    run_camera
 }
 
 run_camera() {
-    camera_present || die "IMX219 not listed by cam -l"
-    local sink
-    sink="$(pick_sink)"
-    run_gst "live IMX219 → HDMI" \
-        "libcamerasrc ! videoconvert ! videoscale ! $sink"
+    local bin="$PREFIX/bin/jaj-cam-preview"
+    [[ -x "$bin" ]] || die "missing $bin — re-run scripts/deploy.sh"
+    banner
+    log "starting software-debayer preview ($bin)"
+    exec "$bin"
 }
 
 run_video() {
