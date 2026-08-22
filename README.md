@@ -65,7 +65,7 @@ If `SIMA_WORK` contains SiMa’s `videos-720p16/video01.mp4`, deploy copies that
 
 ## Run
 
-**Desktop (HDMI):** double-click **JAJ SiMa Demo**.
+**Desktop (HDMI):** double-click **JAJ SiMa Demo**. A 1280×720 (then fullscreen) window should open. SiMa’s IPA prints `[ERROR] Uploaded calibration offsets successfully` — that line is a false alarm.
 
 That starts live IMX219 → SiMa YOLOv8n → bounding boxes on HDMI. **JAJ SiMa Video Detect** runs the same MLA pipeline on the looping clip.
 

@@ -99,6 +99,7 @@ if [ \"$AUTOLOGIN\" = \"1\" ]; then
 fi
 command -v gst-inspect-1.0 >/dev/null
 gst-inspect-1.0 ximagesink >/dev/null 2>&1 || apt-get install -y gstreamer1.0-x gstreamer1.0-gtk3 xfce4-terminal >/dev/null
+command -v wmctrl >/dev/null || apt-get install -y wmctrl >/dev/null
 echo INSTALLED
 ls -la $REMOTE_OPT/bin $REMOTE_OPT/share/sima $REMOTE_OPT/share/media /home/sima/Desktop
 '"

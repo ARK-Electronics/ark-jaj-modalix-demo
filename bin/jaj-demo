@@ -62,13 +62,14 @@ pick_sink() {
         echo "$JAJ_DEMO_SINK"
         return
     fi
-    # SM768 has no Xv ports — prefer ximagesink / gtksink over xvimagesink.
+    # SM768 Xorg rejects XInput on the default ximagesink (BadValue opcode 46),
+    # which creates no window. handle-events=false avoids that path.
     if [[ -n "${DISPLAY:-}" ]] && gst-inspect-1.0 ximagesink >/dev/null 2>&1; then
-        echo "ximagesink force-aspect-ratio=true"
+        echo "ximagesink handle-events=false force-aspect-ratio=true sync=false"
         return
     fi
     if [[ -n "${DISPLAY:-}" ]] && gst-inspect-1.0 gtksink >/dev/null 2>&1; then
-        echo "gtksink"
+        echo "gtksink sync=false"
         return
     fi
     echo "fbdevsink sync=false"
@@ -79,9 +80,35 @@ camera_present() {
 }
 
 stop_demo() {
-    pkill -f 'jaj-demo-pipeline' 2>/dev/null || true
-    pkill -f 'gst-launch-1.0' 2>/dev/null || true
-    pkill -f 'libcamerasrc' 2>/dev/null || true
+    killall gst-launch-1.0 2>/dev/null || true
+    sleep 0.3
+}
+
+banner() {
+    cat <<'EOF'
+============================================================
+  ARK Just a Jetson + SiMa.ai YOLOv8n
+  A video window should open on the HDMI display.
+  Leave this terminal open (Ctrl+C stops the demo).
+
+  SiMa IPA prints [ERROR] "Uploaded calibration offsets
+  successfully" and "API COMMAND FAILED" even when the
+  camera is working — those lines are normal.
+============================================================
+EOF
+}
+
+# Fullscreen the GStreamer output window once it appears.
+fullscreen_loop() {
+    local i
+    for i in $(seq 1 20); do
+        sleep 0.5
+        if command -v wmctrl >/dev/null 2>&1; then
+            wmctrl -r gst-launch-1.0 -b add,fullscreen 2>/dev/null && return 0
+            wmctrl -r GStreamer -b add,fullscreen 2>/dev/null && return 0
+        fi
+    done
+    return 0
 }
 
 require_models() {
@@ -89,15 +116,17 @@ require_models() {
     [[ -f "$PREPROC" && -f "$MLA_CFG" && -f "$BOX_CFG" ]] || die "missing SiMa JSON configs in $SIMA"
 }
 
-# SiMa Palette pipeline from pipeline-multichannel, one 1280x720 NV12
-# stream, HDMI sink instead of OptiView UDP.
-yolo_tail() {
+# Display branch is independent of the MLA aggregator. simaairender never
+# leaves PAUSED/PREROLLING if CVU/MLA don't emit, which used to mean no
+# X window at all. Video goes straight to HDMI; YOLO runs async=false.
+yolo_file_pipe() {
     local sink="$1"
-    if [[ "${JAJ_DEMO_OVERLAY:-render}" == "render" ]]; then
-        printf '%s' "simaaidecoder name=decoder sima-allocator-type=2 ip-queue-min-buffers=2 ip-queue-max-buffers=4 op-pool-cnt=10 ! video/x-raw,format=NV12,width=$WIDTH,height=$HEIGHT,pixel-aspect-ratio=1/1 ! tee name=t t. ! queue max-size-buffers=4 leaky=downstream ! simaaiprocesscvu name=simaai_preprocess num-buffers=3 config=$PREPROC ! simaaiprocessmla name=simaai_process_mla num-buffers=3 config=$MLA_CFG ! simaaiboxdecode name=simaai_boxdecode config=$BOX_CFG ! application/vnd.simaai.tensor ! render. t. ! queue max-size-buffers=4 leaky=downstream ! render. simaairender name=render config=$RENDER_CFG sima-allocator-type=2 ! videoconvert ! $sink"
-    else
-        printf '%s' "simaaidecoder name=decoder sima-allocator-type=2 ip-queue-min-buffers=2 ip-queue-max-buffers=4 op-pool-cnt=10 ! video/x-raw,format=NV12,width=$WIDTH,height=$HEIGHT,pixel-aspect-ratio=1/1 ! tee name=t t. ! queue max-size-buffers=4 leaky=downstream ! simaaiprocesscvu name=simaai_preprocess num-buffers=3 config=$PREPROC ! simaaiprocessmla name=simaai_process_mla num-buffers=3 config=$MLA_CFG ! simaaiboxdecode name=simaai_boxdecode config=$BOX_CFG ! overlay.sink_application_data t. ! queue max-size-buffers=4 leaky=downstream ! overlay.sink_in_img_src simaai-overlay2 name=overlay render-info=input::decoder,bbox::simaai_boxdecode labels-file=$LABELS ! videoconvert ! $sink"
-    fi
+    printf '%s' "filesrc location=$VIDEO ! qtdemux ! h264parse ! simaaidecoder name=decoder sima-allocator-type=2 ip-queue-min-buffers=2 ip-queue-max-buffers=4 op-pool-cnt=10 ! video/x-raw,format=NV12,width=$WIDTH,height=$HEIGHT,pixel-aspect-ratio=1/1 ! tee name=t t. ! queue max-size-buffers=4 ! videoconvert ! $sink t. ! queue max-size-buffers=2 leaky=downstream ! simaaiprocesscvu name=simaai_preprocess num-buffers=3 config=$PREPROC ! simaaiprocessmla name=simaai_process_mla num-buffers=3 config=$MLA_CFG ! simaaiboxdecode name=simaai_boxdecode config=$BOX_CFG ! fakesink async=false"
+}
+
+yolo_camera_pipe() {
+    local sink="$1"
+    printf '%s' "libcamerasrc ! videoconvert ! videoscale ! video/x-raw,format=NV12,width=$WIDTH,height=$HEIGHT ! tee name=v v. ! queue max-size-buffers=3 ! videoconvert ! $sink v. ! queue max-size-buffers=2 leaky=downstream ! videoconvert ! video/x-raw,format=I420 ! openh264enc bitrate=2000 complexity=0 ! h264parse ! simaaidecoder name=decoder sima-allocator-type=2 ip-queue-min-buffers=2 ip-queue-max-buffers=4 op-pool-cnt=10 ! simaaiprocesscvu name=simaai_preprocess num-buffers=3 config=$PREPROC ! simaaiprocessmla name=simaai_process_mla num-buffers=3 config=$MLA_CFG ! simaaiboxdecode name=simaai_boxdecode config=$BOX_CFG ! fakesink async=false"
 }
 
 run_gst() {
@@ -106,41 +135,50 @@ run_gst() {
     local loop="${3:-0}"
     log "pipeline: $desc"
     log "gst-launch-1.0 $pipe"
-    # Word-split the pipeline the same way an interactive gst-launch line would.
+    banner
+    fullscreen_loop &
+    local fs=$!
+    # Filter SiMa IPA noise so the terminal is readable; full log still saved.
+    filter() {
+        grep -vE 'Uploaded calibration offsets|API COMMAND FAILED|AWB USING|iridix USING|Loading custom settings|DRIVER:|HW GEN:|calibration_.*YAML has' \
+            | tee -a "$LOG"
+    }
+    local rc=0
+    set +e
     if [[ "$loop" == "1" ]]; then
         while true; do
             # shellcheck disable=SC2086
-            gst-launch-1.0 -e $pipe || { log "gst-launch failed ($?)"; break; }
+            gst-launch-1.0 -e $pipe 2>&1 | filter
+            rc=${PIPESTATUS[0]}
+            [[ $rc -eq 0 ]] || { log "gst-launch failed ($rc)"; break; }
             log "clip ended — looping"
         done
     else
         # shellcheck disable=SC2086
-        gst-launch-1.0 -e $pipe
-        local rc=$?
-        [[ $rc -eq 0 ]] || die "gst-launch failed ($rc) — see $LOG"
+        gst-launch-1.0 -e $pipe 2>&1 | filter
+        rc=${PIPESTATUS[0]}
+        [[ $rc -eq 0 || $rc -eq 143 || $rc -eq 130 ]] || { set -e; die "gst-launch failed ($rc) — see $LOG"; }
     fi
+    set -e
+    kill "$fs" 2>/dev/null || true
 }
 
 run_video_detect() {
     require_models
     [[ -f "$VIDEO" ]] || die "no clip at $VIDEO — drop an H.264 MP4 there or set JAJ_DEMO_VIDEO"
-    local sink tail
+    local sink
     sink="$(pick_sink)"
-    tail="$(yolo_tail "$sink")"
-    run_gst "YOLOv8n on $VIDEO → HDMI" \
-        "filesrc location=$VIDEO ! qtdemux ! h264parse ! $tail" 1
+    run_gst "YOLOv8n on $VIDEO → HDMI (video always on; MLA async)" \
+        "$(yolo_file_pipe "$sink")" 1
 }
 
 run_camera_detect() {
     require_models
     camera_present || die "IMX219 not listed by cam -l (check cable / ark-jaj.dtbo)"
-    local sink tail
+    local sink
     sink="$(pick_sink)"
-    tail="$(yolo_tail "$sink")"
-    # Scale + encode so the stream enters the same SiMa decoder the official
-    # Palette pipelines use (sima-allocator-type=2).
-    run_gst "YOLOv8n on IMX219 → HDMI" \
-        "libcamerasrc ! videoconvert ! videoscale ! video/x-raw,format=I420,width=$WIDTH,height=$HEIGHT ! openh264enc bitrate=4000 complexity=0 ! h264parse ! $tail"
+    run_gst "YOLOv8n on IMX219 → HDMI (preview always on; MLA async)" \
+        "$(yolo_camera_pipe "$sink")"
 }
 
 run_camera() {
