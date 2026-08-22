@@ -64,15 +64,17 @@ pick_sink() {
     fi
     # SM768 Xorg rejects XInput on the default ximagesink (BadValue opcode 46),
     # which creates no window. handle-events=false avoids that path.
+    # Force BGRx so videoconvert cannot pass NV12 through. NV12 drawn as RGB
+    # looks like luma/static on the top half and a green UV plane on the bottom.
     if [[ -n "${DISPLAY:-}" ]] && gst-inspect-1.0 ximagesink >/dev/null 2>&1; then
-        echo "ximagesink handle-events=false force-aspect-ratio=true sync=false"
+        echo "video/x-raw,format=BGRx ! ximagesink handle-events=false force-aspect-ratio=true sync=false"
         return
     fi
     if [[ -n "${DISPLAY:-}" ]] && gst-inspect-1.0 gtksink >/dev/null 2>&1; then
-        echo "gtksink sync=false"
+        echo "video/x-raw,format=BGRx ! gtksink sync=false"
         return
     fi
-    echo "fbdevsink sync=false"
+    echo "video/x-raw,format=RGB ! fbdevsink sync=false"
 }
 
 camera_present() {
