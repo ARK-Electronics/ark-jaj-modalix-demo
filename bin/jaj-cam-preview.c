@@ -3,11 +3,11 @@
  *
  * SiMa's ARM ISP NV12 is unusable on this IMX219 (no imx219.yaml, AE
  * sticks at exposure=4 / max gain). This captures analog-binned
- * 1640x1232 RAW10 (~60 fps CSI), 2x2-debayers on a display thread,
- * and blits ~30 fps onto HDMI. Capture runs on its own thread so
+ * 1640x1232 RAW10 (~60 fps CSI), bilinear-debayers on the display
+ * thread, and blits onto HDMI. Capture runs on its own thread so
  * CSI DMA is not stalled by XPutImage.
  *
- * Keys: q/Esc quit; 1 RGGB  2 BGGR  3 GRBG  4 GBRG
+ * Keys: q/Esc quit; 1 RGGB (default)  2 BGGR  3 GRBG  4 GBRG
  * Env:  JAJ_EXPOSURE JAJ_AGAIN JAJ_BAYER=RG|BG|GR|GB JAJ_VIDEO_DEV
  */
 #define _GNU_SOURCE
@@ -175,7 +175,7 @@ static enum phase parse_phase(void)
 {
 	const char *s = getenv("JAJ_BAYER");
 	if (!s || !*s)
-		return PH_BGGR;
+		return PH_RGGB;
 	if (!strcasecmp(s, "RG") || !strcasecmp(s, "RGGB"))
 		return PH_RGGB;
 	if (!strcasecmp(s, "BG") || !strcasecmp(s, "BGGR"))
@@ -184,7 +184,7 @@ static enum phase parse_phase(void)
 		return PH_GRBG;
 	if (!strcasecmp(s, "GB") || !strcasecmp(s, "GBRG"))
 		return PH_GBRG;
-	return PH_BGGR;
+	return PH_RGGB;
 }
 
 static const char *phase_name(enum phase p)
@@ -263,29 +263,37 @@ static int configure_binned_mode(const char *dev)
 	return st;
 }
 
+/*
+ * SiMa VDMA packed RAW10 is 4 pixels / 5 bytes, but groups start at
+ * byte 1 of each line (byte 0 is a pad / previous LSB). Using offset 0
+ * treats a near-constant byte as a photosite and destroys the CFA.
+ */
 static void unpack_raw10_msb(const uint8_t *src, int w, int h, int bpl, uint8_t *dst)
 {
+	const int off = 1;
+	int groups = (bpl - off) / 5;
+	int max_x = groups * 4;
+	if (max_x > w)
+		max_x = w;
+	max_x &= ~3;
 	for (int y = 0; y < h; y++) {
-		const uint8_t *s = src + (size_t)y * (size_t)bpl;
+		const uint8_t *s = src + (size_t)y * (size_t)bpl + off;
 		uint8_t *d = dst + (size_t)y * (size_t)w;
-		for (int x = 0; x < w; x += 4) {
+		int x;
+		for (x = 0; x < max_x; x += 4) {
 			int gi = (x >> 2) * 5;
 			int v;
 			v = (int)s[gi] - BL8;
 			d[x] = (uint8_t)(v < 0 ? 0 : v);
-			if (x + 1 < w) {
-				v = (int)s[gi + 1] - BL8;
-				d[x + 1] = (uint8_t)(v < 0 ? 0 : v);
-			}
-			if (x + 2 < w) {
-				v = (int)s[gi + 2] - BL8;
-				d[x + 2] = (uint8_t)(v < 0 ? 0 : v);
-			}
-			if (x + 3 < w) {
-				v = (int)s[gi + 3] - BL8;
-				d[x + 3] = (uint8_t)(v < 0 ? 0 : v);
-			}
+			v = (int)s[gi + 1] - BL8;
+			d[x + 1] = (uint8_t)(v < 0 ? 0 : v);
+			v = (int)s[gi + 2] - BL8;
+			d[x + 2] = (uint8_t)(v < 0 ? 0 : v);
+			v = (int)s[gi + 3] - BL8;
+			d[x + 3] = (uint8_t)(v < 0 ? 0 : v);
 		}
+		for (; x < w; x++)
+			d[x] = 0;
 	}
 }
 
@@ -326,42 +334,69 @@ static inline unsigned apply_cs(unsigned v, int scale, const uint8_t *gamma)
 	return gamma[v];
 }
 
-/*
- * 2x2 analog-bin already averaged 4 photosites. One more 2x2 CFA bin
- * gives 820x616 RGB; we replicate 2x into the 1640x1232 XImage so HDMI
- * is filled without a second filter pass.
- */
-static void debayer_bin2(const uint8_t *bayer, int w, int h,
-			 uint8_t *dst, int dst_bpl, int bpp,
-			 int rshift, int gshift, int bshift, int bo,
-			 const uint8_t *gamma, int rs, int gs, int bs,
-			 enum phase phase,
-			 uint64_t *sum_r, uint64_t *sum_g, uint64_t *sum_b)
+/* Bilinear demosaic. phase selects the color at (0,0). */
+static void debayer_bilinear(const uint8_t *bayer, int w, int h,
+			     uint8_t *dst, int dst_bpl, int bpp,
+			     int rshift, int gshift, int bshift, int bo,
+			     const uint8_t *gamma, int rs, int gs, int bs,
+			     enum phase phase,
+			     uint64_t *sum_r, uint64_t *sum_g, uint64_t *sum_b)
 {
 	uint64_t sr = 0, sg = 0, sb = 0;
-	int out_h = h & ~1;
-	int out_w = w & ~1;
-	for (int y = 0; y < out_h; y += 2) {
-		const uint8_t *row0 = bayer + (size_t)y * (size_t)w;
-		const uint8_t *row1 = row0 + w;
-		uint8_t *d0 = dst + (size_t)y * (size_t)dst_bpl;
-		uint8_t *d1 = d0 + dst_bpl;
-		for (int x = 0; x < out_w; x += 2) {
-			unsigned p00 = row0[x], p01 = row0[x + 1];
-			unsigned p10 = row1[x], p11 = row1[x + 1];
-			unsigned r, g, b;
+	for (int y = 1; y < h - 1; y++) {
+		const uint8_t *pmid = bayer + (size_t)y * (size_t)w;
+		const uint8_t *pup = pmid - w;
+		const uint8_t *pdn = pmid + w;
+		uint8_t *drow = dst + (size_t)y * (size_t)dst_bpl;
+		int yodd = y & 1;
+		for (int x = 1; x < w - 1; x++) {
+			int xodd = x & 1;
+			unsigned p = pmid[x], r, g, b;
+			int kind;
 			switch (phase) {
 			case PH_RGGB:
-				r = p00; g = (p01 + p10) >> 1; b = p11;
+				kind = yodd ? (xodd ? 3 : 2) : (xodd ? 1 : 0);
 				break;
 			case PH_BGGR:
-				b = p00; g = (p01 + p10) >> 1; r = p11;
+				kind = yodd ? (xodd ? 0 : 2) : (xodd ? 1 : 3);
 				break;
 			case PH_GRBG:
-				g = (p00 + p11) >> 1; r = p01; b = p10;
+				kind = yodd ? (xodd ? 2 : 3) : (xodd ? 0 : 1);
 				break;
 			default:
-				g = (p00 + p11) >> 1; b = p01; r = p10;
+				kind = yodd ? (xodd ? 2 : 0) : (xodd ? 3 : 1);
+				break;
+			}
+			switch (kind) {
+			case 0: /* R */
+				r = p;
+				g = (pmid[x - 1] + pmid[x + 1] + pup[x] + pdn[x]) >> 2;
+				b = (pup[x - 1] + pup[x + 1] + pdn[x - 1] + pdn[x + 1]) >> 2;
+				break;
+			case 3: /* B */
+				b = p;
+				g = (pmid[x - 1] + pmid[x + 1] + pup[x] + pdn[x]) >> 2;
+				r = (pup[x - 1] + pup[x + 1] + pdn[x - 1] + pdn[x + 1]) >> 2;
+				break;
+			case 1: /* G on even row */
+				g = p;
+				if (phase == PH_RGGB || phase == PH_GRBG) {
+					r = (pmid[x - 1] + pmid[x + 1]) >> 1;
+					b = (pup[x] + pdn[x]) >> 1;
+				} else {
+					b = (pmid[x - 1] + pmid[x + 1]) >> 1;
+					r = (pup[x] + pdn[x]) >> 1;
+				}
+				break;
+			default: /* G on odd row */
+				g = p;
+				if (phase == PH_RGGB || phase == PH_GRBG) {
+					b = (pmid[x - 1] + pmid[x + 1]) >> 1;
+					r = (pup[x] + pdn[x]) >> 1;
+				} else {
+					r = (pmid[x - 1] + pmid[x + 1]) >> 1;
+					b = (pup[x] + pdn[x]) >> 1;
+				}
 				break;
 			}
 			r = apply_cs(r, rs, gamma);
@@ -370,13 +405,10 @@ static void debayer_bin2(const uint8_t *bayer, int w, int h,
 			sr += r;
 			sg += g;
 			sb += b;
-			unsigned long pixel = ((unsigned long)r << rshift) |
-					      ((unsigned long)g << gshift) |
-					      ((unsigned long)b << bshift);
-			store_px(d0, x, bpp, bo, pixel);
-			store_px(d0, x + 1, bpp, bo, pixel);
-			store_px(d1, x, bpp, bo, pixel);
-			store_px(d1, x + 1, bpp, bo, pixel);
+			store_px(drow, x, bpp, bo,
+				 ((unsigned long)r << rshift) |
+				 ((unsigned long)g << gshift) |
+				 ((unsigned long)b << bshift));
 		}
 	}
 	*sum_r = sr;
@@ -695,12 +727,12 @@ int main(void)
 		unpack_raw10_msb(snap, src_w, src_h, bpl, raw8);
 
 		uint64_t sr, sg, sb;
-		debayer_bin2(raw8, src_w, src_h,
-			     (uint8_t *)ximg->data, ximg->bytes_per_line, ximg->bits_per_pixel,
-			     rshift, gshift, bshift, ximg->byte_order, gamma,
-			     rs, gs, bs, phase, &sr, &sg, &sb);
+		debayer_bilinear(raw8, src_w, src_h,
+				 (uint8_t *)ximg->data, ximg->bytes_per_line, ximg->bits_per_pixel,
+				 rshift, gshift, bshift, ximg->byte_order, gamma,
+				 rs, gs, bs, phase, &sr, &sg, &sb);
 
-		uint64_t npix = (uint64_t)(src_w / 2) * (uint64_t)(src_h / 2);
+		uint64_t npix = (uint64_t)(src_w - 2) * (uint64_t)(src_h - 2);
 		if (npix < 1)
 			npix = 1;
 		unsigned mean = (unsigned)((sr + sg + sb) / (3 * npix));
