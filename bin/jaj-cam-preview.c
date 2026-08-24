@@ -3,7 +3,8 @@
  *
  * SiMa's ARM ISP NV12 is unusable on this IMX219. Packed RAW10 from
  * the CSI is not a usable Bayer mosaic. This captures analog-binned
- * 1640x1232 8-bit RGGB, 2x2-debayers, and scales onto HDMI.
+ * 1640x1232 8-bit RGGB, bilinear-debayers at full capture size, and
+ * scales onto HDMI.
  * Capture runs on its own thread so CSI DMA is not stalled by XPutImage.
  *
  * Keys: q/Esc quit; 1 RGGB (default)  2 BGGR  3 GRBG  4 GBRG
@@ -316,35 +317,68 @@ static inline unsigned apply_cs(unsigned v, int scale, const uint8_t *gamma)
 	return gamma[v];
 }
 
-/* 2x2 CFA bin to packed RGB888 at w/2 x h/2. */
-static void debayer_bin2_rgb(const uint8_t *bayer, int w, int h,
-			     uint8_t *rgb, enum phase phase,
-			     const uint8_t *gamma, int rs, int gs, int bs,
-			     uint64_t *sum_r, uint64_t *sum_g, uint64_t *sum_b)
+/* Bilinear demosaic to packed RGB888 at full capture size. */
+static void debayer_bilinear_rgb(const uint8_t *bayer, int w, int h,
+				 uint8_t *rgb, enum phase phase,
+				 const uint8_t *gamma, int rs, int gs, int bs,
+				 uint64_t *sum_r, uint64_t *sum_g, uint64_t *sum_b)
 {
 	uint64_t sr = 0, sg = 0, sb = 0;
-	int mw = w / 2, mh = h / 2;
-	for (int y = 0; y < mh; y++) {
-		const uint8_t *row0 = bayer + (size_t)(y * 2) * (size_t)w;
-		const uint8_t *row1 = row0 + w;
-		uint8_t *d = rgb + (size_t)y * (size_t)mw * 3;
-		for (int x = 0; x < mw; x++) {
-			int sx = x * 2;
-			unsigned p00 = row0[sx], p01 = row0[sx + 1];
-			unsigned p10 = row1[sx], p11 = row1[sx + 1];
-			unsigned r, g, b;
+	memset(rgb, 0, (size_t)w * (size_t)h * 3);
+	for (int y = 1; y < h - 1; y++) {
+		const uint8_t *pmid = bayer + (size_t)y * (size_t)w;
+		const uint8_t *pup = pmid - w;
+		const uint8_t *pdn = pmid + w;
+		uint8_t *d = rgb + (size_t)y * (size_t)w * 3;
+		int yodd = y & 1;
+		for (int x = 1; x < w - 1; x++) {
+			int xodd = x & 1;
+			unsigned p = pmid[x], r, g, b;
+			int kind;
 			switch (phase) {
 			case PH_RGGB:
-				r = p00; g = (p01 + p10) >> 1; b = p11;
+				kind = yodd ? (xodd ? 3 : 2) : (xodd ? 1 : 0);
 				break;
 			case PH_BGGR:
-				b = p00; g = (p01 + p10) >> 1; r = p11;
+				kind = yodd ? (xodd ? 0 : 2) : (xodd ? 1 : 3);
 				break;
 			case PH_GRBG:
-				g = (p00 + p11) >> 1; r = p01; b = p10;
+				kind = yodd ? (xodd ? 2 : 3) : (xodd ? 0 : 1);
 				break;
 			default:
-				g = (p00 + p11) >> 1; b = p01; r = p10;
+				kind = yodd ? (xodd ? 2 : 0) : (xodd ? 3 : 1);
+				break;
+			}
+			switch (kind) {
+			case 0:
+				r = p;
+				g = (pmid[x - 1] + pmid[x + 1] + pup[x] + pdn[x]) >> 2;
+				b = (pup[x - 1] + pup[x + 1] + pdn[x - 1] + pdn[x + 1]) >> 2;
+				break;
+			case 3:
+				b = p;
+				g = (pmid[x - 1] + pmid[x + 1] + pup[x] + pdn[x]) >> 2;
+				r = (pup[x - 1] + pup[x + 1] + pdn[x - 1] + pdn[x + 1]) >> 2;
+				break;
+			case 1:
+				g = p;
+				if (phase == PH_RGGB || phase == PH_GRBG) {
+					r = (pmid[x - 1] + pmid[x + 1]) >> 1;
+					b = (pup[x] + pdn[x]) >> 1;
+				} else {
+					b = (pmid[x - 1] + pmid[x + 1]) >> 1;
+					r = (pup[x] + pdn[x]) >> 1;
+				}
+				break;
+			default:
+				g = p;
+				if (phase == PH_RGGB || phase == PH_GRBG) {
+					b = (pmid[x - 1] + pmid[x + 1]) >> 1;
+					r = (pup[x] + pdn[x]) >> 1;
+				} else {
+					r = (pmid[x - 1] + pmid[x + 1]) >> 1;
+					b = (pup[x] + pdn[x]) >> 1;
+				}
 				break;
 			}
 			r = apply_cs(r, rs, gamma);
@@ -456,8 +490,8 @@ int main(void)
 	bpl = (int)fmt.fmt.pix.bytesperline;
 	if (bpl < src_w)
 		bpl = src_w;
-	int mid_w = src_w / 2;
-	int mid_h = src_h / 2;
+	int mid_w = src_w;
+	int mid_h = src_h;
 	int out_w = src_w;
 	int out_h = src_h;
 	fprintf(stderr, "capture %dx%d RGGB8 bpl=%d size=%u\n",
@@ -700,8 +734,8 @@ int main(void)
 		copy_bayer8(snap, src_w, src_h, bpl, raw8);
 
 		uint64_t sr, sg, sb;
-		debayer_bin2_rgb(raw8, src_w, src_h, rgb, phase, gamma, rs, gs, bs,
-				 &sr, &sg, &sb);
+		debayer_bilinear_rgb(raw8, src_w, src_h, rgb, phase, gamma, rs, gs, bs,
+				     &sr, &sg, &sb);
 		scale_rgb_to_ximage(rgb, mid_w, mid_h,
 				    (uint8_t *)ximg->data, out_w, out_h, ximg->bytes_per_line,
 				    ximg->bits_per_pixel, ximg->byte_order, rshift, gshift, bshift);
