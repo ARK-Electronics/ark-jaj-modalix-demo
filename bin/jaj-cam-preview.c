@@ -1,11 +1,10 @@
 /*
  * Live IMX219 preview for JAJ + Modalix.
  *
- * SiMa's ARM ISP NV12 is unusable on this IMX219 (no imx219.yaml, AE
- * sticks at exposure=4 / max gain). This captures analog-binned
- * 1640x1232 RAW10 (~60 fps CSI), bilinear-debayers on the display
- * thread, and blits onto HDMI. Capture runs on its own thread so
- * CSI DMA is not stalled by XPutImage.
+ * SiMa's ARM ISP NV12 is unusable on this IMX219. Packed RAW10 from
+ * the CSI is not a usable Bayer mosaic. This captures analog-binned
+ * 1640x1232 8-bit RGGB, 2x2-debayers, and scales onto HDMI.
+ * Capture runs on its own thread so CSI DMA is not stalled by XPutImage.
  *
  * Keys: q/Esc quit; 1 RGGB (default)  2 BGGR  3 GRBG  4 GBRG
  * Env:  JAJ_EXPOSURE JAJ_AGAIN JAJ_BAYER=RG|BG|GR|GB JAJ_VIDEO_DEV
@@ -219,7 +218,7 @@ static int clampi(int v, int lo, int hi)
 	return v;
 }
 
-static int video_is_binned(const char *dev)
+static int video_is_bayer8(const char *dev)
 {
 	int fd = open(dev, O_RDWR);
 	struct v4l2_format fmt;
@@ -230,71 +229,53 @@ static int video_is_binned(const char *dev)
 	fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	if (xioctl(fd, VIDIOC_G_FMT, &fmt) == 0 &&
 	    fmt.fmt.pix.width == 1640 && fmt.fmt.pix.height == 1232 &&
-	    fmt.fmt.pix.pixelformat == v4l2_fourcc('R', 'G', '1', '0'))
+	    fmt.fmt.pix.pixelformat == v4l2_fourcc('R', 'G', 'G', 'B'))
 		ok = 1;
 	close(fd);
 	return ok;
 }
 
 /*
- * Analog-binned 1640x1232. SiMa CSI only locks if DV-timings are the
- * interlaced BT values libcamera programs (query-after-S_FMT returns
- * progressive and then STREAMON times out).
+ * 8-bit analog-binned 1640x1232. Packed RAW10 on this CSI is not a
+ * usable Bayer mosaic. SRGGB8 is 1 byte/pixel and demosaics cleanly.
  */
 static int configure_binned_mode(const char *dev)
 {
-	if (video_is_binned(dev)) {
-		fprintf(stderr, "video0 already 1640x1232 RG10\n");
+	if (video_is_bayer8(dev)) {
+		fprintf(stderr, "video0 already 1640x1232 RGGB8\n");
 		return 0;
 	}
-	fprintf(stderr, "init IMX219 1640x1232 analog-bin + CSI DV-timings...\n");
+	fprintf(stderr, "init IMX219 1640x1232 SRGGB8 + CSI DV-timings...\n");
 	int st = system(
-		"media-ctl -d /dev/media0 -V '\"imx219 6-0010\":0[fmt:SRGGB10_1X10/1640x1232 field:none]' && "
+		"media-ctl -d /dev/media0 -V '\"imx219 6-0010\":0[fmt:SRGGB8_1X8/1640x1232 field:none]' && "
 		"v4l2-ctl -d /dev/v4l-subdev1 --set-dv-bt-timings="
 		"width=1640,height=1232,interlaced=1,polarities=0,pixelclock=456000000,"
 		"hfp=16,hs=16,hbp=200,vfp=15,vs=2,vbp=2,il_vfp=2,il_vs=0,il_vbp=0 && "
-		"media-ctl -d /dev/media0 -V '\"csidev-40c3000.csi\":0[fmt:SRGGB10_1X10/1640x1232 field:none]' && "
-		"media-ctl -d /dev/media0 -V '\"csidev-40c3000.csi\":1[fmt:SRGGB10_1X10/1640x1232 field:none]' && "
-		"media-ctl -d /dev/media0 -V '\"vdma.1\":0[fmt:SRGGB10_1X10/1640x1232 field:none]' && "
-		"media-ctl -d /dev/media0 -V '\"vdma.1\":4[fmt:SRGGB10_1X10/1640x1232 field:none]'"
+		"media-ctl -d /dev/media0 -V '\"csidev-40c3000.csi\":0[fmt:SRGGB8_1X8/1640x1232 field:none]' && "
+		"media-ctl -d /dev/media0 -V '\"csidev-40c3000.csi\":1[fmt:SRGGB8_1X8/1640x1232 field:none]' && "
+		"media-ctl -d /dev/media0 -V '\"vdma.1\":0[fmt:SRGGB8_1X8/1640x1232 field:none]' && "
+		"media-ctl -d /dev/media0 -V '\"vdma.1\":4[fmt:SRGGB8_1X8/1640x1232 field:none]'"
 	);
 	if (st != 0)
 		fprintf(stderr, "pipeline init returned %d\n", st);
 	return st;
 }
 
-/*
- * SiMa VDMA packed RAW10 is 4 pixels / 5 bytes, but groups start at
- * byte 1 of each line (byte 0 is a pad / previous LSB). Using offset 0
- * treats a near-constant byte as a photosite and destroys the CFA.
- */
-static void unpack_raw10_msb(const uint8_t *src, int w, int h, int bpl, uint8_t *dst)
+/* 8-bit Bayer copy, black-level subtract, 1.5x preview gain. */
+static void copy_bayer8(const uint8_t *src, int w, int h, int bpl, uint8_t *dst)
 {
-	const int off = 1;
-	int groups = (bpl - off) / 5;
-	int max_x = groups * 4;
-	if (max_x > w)
-		max_x = w;
-	max_x &= ~3;
 	for (int y = 0; y < h; y++) {
-		const uint8_t *s = src + (size_t)y * (size_t)bpl + off;
+		const uint8_t *s = src + (size_t)y * (size_t)bpl;
 		uint8_t *d = dst + (size_t)y * (size_t)w;
-		int x;
-		for (x = 0; x < max_x; x += 4) {
-			int gi = (x >> 2) * 5;
-			int v;
-			v = (int)s[gi] - BL8;
-			d[x] = (uint8_t)(v < 0 ? 0 : v);
-			v = (int)s[gi + 2] - BL8;
-			d[x + 2] = (uint8_t)(v < 0 ? 0 : v);
-			v = (int)s[gi + 3] - BL8;
-			d[x + 3] = (uint8_t)(v < 0 ? 0 : v);
-			/* s[gi+1] is a near-constant pad (vertical lines if used).
-			 * Copy the same-CFA sample two pixels over. */
-			d[x + 1] = d[x + 3];
+		for (int x = 0; x < w; x++) {
+			int v = (int)s[x] - BL8;
+			if (v < 0)
+				v = 0;
+			v = (v * 512) >> 8;
+			if (v > 255)
+				v = 255;
+			d[x] = (uint8_t)v;
 		}
-		for (; x < w; x++)
-			d[x] = 0;
 	}
 }
 
@@ -382,26 +363,6 @@ static void debayer_bin2_rgb(const uint8_t *bayer, int w, int h,
 	*sum_b = sb;
 }
 
-static void hblur3_rgb(uint8_t *rgb, int w, int h)
-{
-	uint8_t *tmp = malloc((size_t)w * 3);
-	if (!tmp)
-		return;
-	for (int y = 0; y < h; y++) {
-		uint8_t *row = rgb + (size_t)y * (size_t)w * 3;
-		memcpy(tmp, row, (size_t)w * 3);
-		for (int x = 1; x < w - 1; x++) {
-			for (int c = 0; c < 3; c++) {
-				unsigned s = tmp[(x - 1) * 3 + c] +
-					     (unsigned)tmp[x * 3 + c] * 2u +
-					     tmp[(x + 1) * 3 + c];
-				row[x * 3 + c] = (uint8_t)(s >> 2);
-			}
-		}
-	}
-	free(tmp);
-}
-
 static void scale_rgb_to_ximage(const uint8_t *rgb, int rw, int rh,
 				uint8_t *dst, int dw, int dh, int dst_bpl,
 				int bpp, int bo, int rshift, int gshift, int bshift)
@@ -426,8 +387,8 @@ static void scale_rgb_to_ximage(const uint8_t *rgb, int rw, int rh,
 int main(void)
 {
 	const char *dev = getenv("JAJ_VIDEO_DEV") ? getenv("JAJ_VIDEO_DEV") : "/dev/video0";
-	int exposure = env_int("JAJ_EXPOSURE", 900);
-	int again = env_int("JAJ_AGAIN", 40);
+	int exposure = env_int("JAJ_EXPOSURE", 1500);
+	int again = env_int("JAJ_AGAIN", 80);
 	int dgain = env_int("JAJ_DGAIN", 256);
 	enum phase phase = parse_phase();
 	int exp_min = 4, exp_max = 1700, gain_min = 0, gain_max = 232;
@@ -480,27 +441,27 @@ int main(void)
 	int src_w = (int)fmt.fmt.pix.width;
 	int src_h = (int)fmt.fmt.pix.height;
 	int bpl = (int)fmt.fmt.pix.bytesperline;
-	if (src_w < 64 || src_h < 64) {
-		fmt.fmt.pix.width = 1640;
-		fmt.fmt.pix.height = 1232;
-		fmt.fmt.pix.pixelformat = v4l2_fourcc('R', 'G', '1', '0');
-		fmt.fmt.pix.field = V4L2_FIELD_NONE;
-		if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
-			perror("VIDIOC_S_FMT");
-			return 1;
-		}
-		src_w = (int)fmt.fmt.pix.width;
-		src_h = (int)fmt.fmt.pix.height;
-		bpl = (int)fmt.fmt.pix.bytesperline;
+	memset(&fmt, 0, sizeof(fmt));
+	fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	fmt.fmt.pix.width = 1640;
+	fmt.fmt.pix.height = 1232;
+	fmt.fmt.pix.pixelformat = v4l2_fourcc('R', 'G', 'G', 'B');
+	fmt.fmt.pix.field = V4L2_FIELD_NONE;
+	if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
+		perror("VIDIOC_S_FMT RGGB");
+		return 1;
 	}
-	if (bpl < (src_w * 10) / 8)
-		bpl = (src_w * 10) / 8;
+	src_w = (int)fmt.fmt.pix.width;
+	src_h = (int)fmt.fmt.pix.height;
+	bpl = (int)fmt.fmt.pix.bytesperline;
+	if (bpl < src_w)
+		bpl = src_w;
 	int mid_w = src_w / 2;
 	int mid_h = src_h / 2;
 	int out_w = src_w;
 	int out_h = src_h;
-	fprintf(stderr, "capture %dx%d RG10 bpl=%d size=%u → preview %dx%d\n",
-		src_w, src_h, bpl, fmt.fmt.pix.sizeimage, out_w, out_h);
+	fprintf(stderr, "capture %dx%d RGGB8 bpl=%d size=%u\n",
+		src_w, src_h, bpl, fmt.fmt.pix.sizeimage);
 
 	struct v4l2_requestbuffers req;
 	memset(&req, 0, sizeof(req));
@@ -736,12 +697,11 @@ int main(void)
 			continue;
 		}
 
-		unpack_raw10_msb(snap, src_w, src_h, bpl, raw8);
+		copy_bayer8(snap, src_w, src_h, bpl, raw8);
 
 		uint64_t sr, sg, sb;
 		debayer_bin2_rgb(raw8, src_w, src_h, rgb, phase, gamma, rs, gs, bs,
 				 &sr, &sg, &sb);
-		hblur3_rgb(rgb, mid_w, mid_h);
 		scale_rgb_to_ximage(rgb, mid_w, mid_h,
 				    (uint8_t *)ximg->data, out_w, out_h, ximg->bytes_per_line,
 				    ximg->bits_per_pixel, ximg->byte_order, rshift, gshift, bshift);
@@ -752,21 +712,6 @@ int main(void)
 		unsigned mean = (unsigned)((sr + sg + sb) / (3 * npix));
 
 		if ((frame & 7u) == 7u) {
-			uint64_t mr = sr / npix, mg = sg / npix, mb = sb / npix;
-			uint64_t m = (mr + mg + mb) / 3;
-			if (mr < 1)
-				mr = 1;
-			if (mg < 1)
-				mg = 1;
-			if (mb < 1)
-				mb = 1;
-			int nrs = (int)((m * 256) / mr);
-			int ngs = (int)((m * 256) / mg);
-			int nbs = (int)((m * 256) / mb);
-			rs = clampi(nrs, 160, 360);
-			gs = clampi(ngs, 160, 360);
-			bs = clampi(nbs, 160, 360);
-
 			if (sfd >= 0) {
 				if (mean < 70) {
 					if (exposure < exp_max)
