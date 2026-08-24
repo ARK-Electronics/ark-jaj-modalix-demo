@@ -116,8 +116,8 @@ ls -la $REMOTE_OPT/bin $REMOTE_OPT/share/sima $REMOTE_OPT/share/media /home/sima
 
 echo
 echo "Desktop launchers:"
-echo "  JAJ SiMa Demo          — live camera YOLO overlay"
-echo "  JAJ SiMa Video Detect  — looping clip YOLO overlay"
+echo "  JAJ SiMa Demo          — live IMX219 YOLOv8n overlay"
+echo "  JAJ SiMa Video Detect  — looping clip YOLOv8n overlay"
 echo
 echo "Or from SSH:"
 echo "  ssh $BOARD /opt/ark-jaj-demo/bin/jaj-demo detect"

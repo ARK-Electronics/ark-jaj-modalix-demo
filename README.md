@@ -2,23 +2,20 @@
 
 HDMI object detection on an [ARK Just a Jetson](https://arkelectron.com/product/ark-just-a-jetson/) carrier with a [SiMa.ai Modalix](https://sima.ai) SoM and an IMX219 CSI camera.
 
-Live camera HDMI uses **IMX219 analog-binned 1640×1232 RAW10** (`jaj-cam-preview`). SiMa’s ARM ISP has no `imx219.yaml` and its NV12 is not usable. The preview:
-
-- programs CSI DV-timings and captures RG10 at ~60 fps on a dedicated thread
-- captures analog-binned **8-bit RGGB** (the SiMa ARM ISP has no IMX219 calibration and outputs noise; packed RAW10 is not a usable mosaic). Bilinear-debayers at 1640×1232 and scales 4:3 to fit HDMI.
-
-Override with `JAJ_EXPOSURE`, `JAJ_AGAIN`, `JAJ_BAYER=RG|BG|GR|GB`.
-
-The looping-clip path reuses **SiMa.ai’s Palette GStreamer plugins and the YOLOv8n MLA ELF** from [`pipeline-multichannel`](https://github.com/SiMa-ai/pipeline-multichannel). Detections are drawn on HDMI with cairooverlay (SiMa `overlay2` / `simaairender` reject or hang on this decoder’s caps).
+Live object detection uses **IMX219 analog-binned 1640×1232 8-bit RGGB** (SiMa’s ARM ISP has no `imx219.yaml` and its NV12 is not usable). Frames are demosaiced, cropped to 1280×720, then run through **SiMa.ai Palette plugins** (`simaaiencoder` → `simaaidecoder` → CVU → MLA YOLOv8n → boxdecode). Boxes are drawn with cairooverlay (SiMa `overlay2` / `simaairender` reject this decoder’s caps).
 
 ```
-loop.mp4 ──► simaaidecoder (NV12 1280×720)
-                 │
-                 ├── videoconvert ──► cairooverlay ──► HDMI (ximagesink)
-                 │                         ▲
-                 └── CVU ──► MLA YOLOv8n ──┘
-                            ──► boxdecode
+IMX219 RGGB 1640×1232 ──► bayer2rgb ──► NV12 1280×720
+                                           │
+                     ┌─────────────────────┤
+                     ▼                     ▼
+              cairooverlay          simaaiencoder
+              HDMI ximagesink              │
+                     ▲              simaaidecoder
+                     └──── boxdecode ◄── CVU/MLA YOLOv8n
 ```
+
+Override exposure/gain with `JAJ_EXPOSURE`, `JAJ_AGAIN`. Preview-only (no MLA) is `jaj-demo camera`. The looping-clip path is `jaj-demo video-detect`.
 
 ## Hardware
 
@@ -72,7 +69,7 @@ If `SIMA_WORK` contains SiMa’s `videos-720p16/video01.mp4`, deploy copies that
 
 **Desktop (HDMI):** double-click **JAJ SiMa Demo**. A 1280×720 (then fullscreen) window should open. SiMa’s IPA prints `[ERROR] Uploaded calibration offsets successfully` — that line is a false alarm.
 
-That starts the live IMX219 HDMI preview. **JAJ SiMa Video Detect** runs SiMa YOLOv8n on the looping clip and draws labeled boxes on HDMI.
+That starts live IMX219 → SiMa YOLOv8n → labeled boxes on HDMI. **JAJ SiMa Video Detect** runs the same MLA pipeline on the looping clip.
 
 From SSH (once XFCE is on `:0`):
 

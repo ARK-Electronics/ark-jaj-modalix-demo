@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """HDMI YOLOv8n overlay for ARK Just a Jetson + SiMa.ai Modalix.
 
-Hardware path: simaaidecoder → CVU preprocess → MLA (YOLOv8n ELF) →
-simaaiboxdecode. SiMa's overlay2/render plugins hang or reject these
-caps (pixel-aspect-ratio subset), so boxes are composited with
-cairooverlay onto BGRx and shown with ximagesink.
+Hardware path: simaaidecoder (or live IMX219 → simaaiencoder → decoder)
+→ CVU preprocess → MLA (YOLOv8n ELF) → simaaiboxdecode. SiMa's
+overlay2/render plugins hang or reject these caps, so boxes are
+composited with cairooverlay onto BGRx and shown with ximagesink.
 """
 from __future__ import annotations
 
@@ -108,6 +108,56 @@ def class_color(cls: int) -> tuple[float, float, float]:
     return PALETTE[cls % len(PALETTE)]
 
 
+def _run(cmd: str) -> int:
+    log(f"$ {cmd}")
+    return subprocess.call(cmd, shell=True)
+
+
+def imx219_is_bayer8(dev: str) -> bool:
+    try:
+        out = subprocess.check_output(["v4l2-ctl", "-d", dev, "--get-fmt-video"], text=True, timeout=3)
+    except (subprocess.CalledProcessError, FileNotFoundError, subprocess.TimeoutExpired):
+        return False
+    return "1640/1232" in out and "RGGB" in out
+
+
+def configure_imx219(dev: str = "/dev/video0") -> None:
+    """Analog-bin 1640x1232 8-bit RGGB. Same media-ctl as jaj-cam-preview."""
+    if imx219_is_bayer8(dev):
+        log(f"{dev} already 1640x1232 RGGB8")
+    else:
+        log("init IMX219 1640x1232 SRGGB8 + CSI DV-timings")
+        st = _run(
+            "media-ctl -d /dev/media0 -V '\"imx219 6-0010\":0[fmt:SRGGB8_1X8/1640x1232 field:none]' && "
+            "v4l2-ctl -d /dev/v4l-subdev1 --set-dv-bt-timings="
+            "width=1640,height=1232,interlaced=1,polarities=0,pixelclock=456000000,"
+            "hfp=16,hs=16,hbp=200,vfp=15,vs=2,vbp=2,il_vfp=2,il_vs=0,il_vbp=0 && "
+            "media-ctl -d /dev/media0 -V '\"csidev-40c3000.csi\":0[fmt:SRGGB8_1X8/1640x1232 field:none]' && "
+            "media-ctl -d /dev/media0 -V '\"csidev-40c3000.csi\":1[fmt:SRGGB8_1X8/1640x1232 field:none]' && "
+            "media-ctl -d /dev/media0 -V '\"vdma.1\":0[fmt:SRGGB8_1X8/1640x1232 field:none]' && "
+            "media-ctl -d /dev/media0 -V '\"vdma.1\":4[fmt:SRGGB8_1X8/1640x1232 field:none]'"
+        )
+        if st != 0:
+            log(f"pipeline init returned {st}")
+    exposure = int(os.environ.get("JAJ_EXPOSURE", "1500"))
+    again = int(os.environ.get("JAJ_AGAIN", "80"))
+    for i in range(8):
+        sub = f"/dev/v4l-subdev{i}"
+        if not os.path.exists(sub):
+            continue
+        try:
+            ctrls = subprocess.check_output(["v4l2-ctl", "-d", sub, "--list-ctrls"], text=True, timeout=3)
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            continue
+        if "exposure" not in ctrls:
+            continue
+        log(f"imx219 controls on {sub} exposure={exposure} again={again}")
+        _run(f"v4l2-ctl -d {sub} --set-ctrl=exposure={exposure}")
+        if "analogue_gain" in ctrls or "analog" in ctrls:
+            _run(f"v4l2-ctl -d {sub} --set-ctrl=analogue_gain={again}")
+        break
+
+
 def rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
     r = min(r, w * 0.5, h * 0.5)
     cr.new_sub_path()
@@ -159,7 +209,7 @@ class OverlayDemo:
         self.frame_h = args.height
         self.inferences = 0
         self.last_n = 0
-        self.last_infer_t = 0.0
+        self.infer_times: list[float] = []
         self.infer_fps = 0.0
         self.draw_times: list[float] = []
         self.disp_fps = 0.0
@@ -171,8 +221,31 @@ class OverlayDemo:
         self.got_boxes = False
         self.drew_frames = 0
         self.restart_clip = False
+        self.dumped_frame = False
 
     def pipeline_desc(self) -> str:
+        if self.args.camera:
+            return self._camera_pipe()
+        return self._file_pipe()
+
+    def _display_branch(self) -> str:
+        return (
+            "t. ! queue max-size-buffers=4 name=dispq ! "
+            "videoconvert ! video/x-raw,format=BGRx ! "
+            "cairooverlay name=overlay draw-on-transparent-surface=true ! "
+            "ximagesink name=xsink handle-events=false force-aspect-ratio=true sync=false "
+        )
+
+    def _mla_after_decoder(self) -> str:
+        a = self.args
+        return (
+            f"simaaiprocesscvu name=simaai_preprocess num-buffers=3 config={a.preproc} ! "
+            f"simaaiprocessmla name=simaai_process_mla num-buffers=3 config={a.mla} ! "
+            f"simaaiboxdecode name=simaai_boxdecode config={a.box} ! "
+            f"fakesink name=boxsink async=false sync=false"
+        )
+
+    def _file_pipe(self) -> str:
         a = self.args
         sleep_us = int(1_000_000 / max(1, a.fps))
         return (
@@ -182,15 +255,37 @@ class OverlayDemo:
             f"identity name=pace sleep-time={sleep_us} ! "
             f"video/x-raw,format=NV12,width={a.width},height={a.height} ! "
             f"tee name=t "
-            f"t. ! queue max-size-buffers=4 name=dispq ! "
-            f"videoconvert ! video/x-raw,format=BGRx ! "
-            f"cairooverlay name=overlay draw-on-transparent-surface=true ! "
-            f"ximagesink name=xsink handle-events=false force-aspect-ratio=true sync=false "
+            f"{self._display_branch()}"
             f"t. ! queue max-size-buffers=2 leaky=downstream name=mlq ! "
-            f"simaaiprocesscvu name=simaai_preprocess num-buffers=3 config={a.preproc} ! "
-            f"simaaiprocessmla name=simaai_process_mla num-buffers=3 config={a.mla} ! "
-            f"simaaiboxdecode name=simaai_boxdecode config={a.box} ! "
-            f"fakesink name=boxsink async=false sync=false"
+            f"{self._mla_after_decoder()}"
+        )
+
+    def _camera_pipe(self) -> str:
+        """Live IMX219 8-bit RGGB. CVU needs SiMa metadata, so NV12 is
+        hardware-encoded and decoded (simaaiencoder → simaaidecoder) before MLA.
+        HDMI shows the camera NV12 (not the re-decoded bitstream)."""
+        a = self.args
+        fps = max(1, a.fps)
+        # 1640x1232 4:3 → 16:9 crop for 1280x720 HDMI.
+        return (
+            f"v4l2src device={a.device} io-mode=mmap do-timestamp=true ! "
+            f"video/x-bayer,format=rggb,width=1640,height=1232 ! "
+            f"bayer2rgb ! videoconvert ! "
+            f"gamma gamma=2.2 ! videobalance contrast=1.2 brightness=0.04 ! "
+            f"videocrop top=155 bottom=155 ! "
+            f"videoscale method=1 ! videorate skip-to-first=true ! "
+            f"video/x-raw,format=NV12,width={a.width},height={a.height},framerate={fps}/1 ! "
+            f"tee name=t "
+            f"{self._display_branch()}"
+            f"t. ! queue max-size-buffers=2 leaky=downstream name=mlq ! "
+            f"simaaiencoder name=enc enc-width={a.width} enc-height={a.height} "
+            f"enc-fmt=NV12 enc-type=h264 enc-bitrate=3000 enc-frame-rate={fps} "
+            f"enc-profile=main enc-level=4.0 enc-ip-mode=async "
+            f"ip-queue-min-buffers=2 ip-queue-max-buffers=4 ! "
+            f"h264parse ! "
+            f"simaaidecoder name=decoder sima-allocator-type=2 "
+            f"ip-queue-min-buffers=2 ip-queue-max-buffers=4 op-pool-cnt=10 ! "
+            f"{self._mla_after_decoder()}"
         )
 
     def on_probe(self, pad, info):
@@ -204,10 +299,10 @@ class OverlayDemo:
             self.boxes = boxes
             self.inferences += 1
             self.last_n = len(boxes)
-            dt = now - self.last_infer_t
-            if dt > 0:
-                self.infer_fps = (0.8 * self.infer_fps + 0.2 / dt) if self.last_infer_t else 1.0 / max(dt, 1e-3)
-            self.last_infer_t = now
+            self.infer_times.append(now)
+            cutoff = now - 1.0
+            self.infer_times = [t for t in self.infer_times if t >= cutoff]
+            self.infer_fps = float(len(self.infer_times))
             self.got_boxes = self.got_boxes or bool(data)
         if self.inferences <= 3 or self.inferences % 40 == 0:
             summary = ", ".join(f"{b[6]} {b[4]:.2f}" for b in boxes[:6]) or "none"
@@ -275,7 +370,10 @@ class OverlayDemo:
         cr.set_font_size(12)
         cr.set_source_rgba(0.70, 0.80, 0.86, 0.95)
         cr.move_to(18, 42)
-        cr.show_text("Just a Jetson  ·  Modalix MLA  ·  YOLOv8n")
+        if self.args.camera:
+            cr.show_text("Just a Jetson  ·  IMX219 live  ·  Modalix MLA  ·  YOLOv8n")
+        else:
+            cr.show_text("Just a Jetson  ·  Modalix MLA  ·  YOLOv8n")
 
         counts: dict[str, int] = {}
         for b in boxes:
@@ -289,7 +387,10 @@ class OverlayDemo:
         cr.move_to(w - tw - 18, 24)
         cr.show_text(stats)
 
-        badge = "MLA LIVE" if inferences else "MLA WAIT"
+        if self.args.camera:
+            badge = "CAM LIVE" if inferences else "CAM WAIT"
+        else:
+            badge = "MLA LIVE" if inferences else "MLA WAIT"
         br, bg, bb = (0.00, 0.90, 0.76) if inferences else (1.00, 0.69, 0.13)
         cr.set_font_size(11)
         bw = cr.text_extents(badge)[2] + 16
@@ -303,7 +404,10 @@ class OverlayDemo:
 
         cr.set_font_size(12)
         cr.set_source_rgba(0.75, 0.86, 0.90, 0.95)
-        foot = "simaaidecoder  →  CVU preprocess  →  MLA  →  boxdecode"
+        if self.args.camera:
+            foot = "IMX219 RGGB  →  simaaiencoder  →  decoder  →  CVU  →  MLA"
+        else:
+            foot = "simaaidecoder  →  CVU preprocess  →  MLA  →  boxdecode"
         cr.move_to(18, h - 12)
         cr.show_text(foot)
 
@@ -456,7 +560,39 @@ class OverlayDemo:
         if src is None:
             raise RuntimeError("simaaiboxdecode has no src pad")
         src.add_probe(Gst.PadProbeType.BUFFER, self.on_probe)
+        if self.args.dump_frame:
+            overlay_src = overlay.get_static_pad("src")
+            if overlay_src is not None:
+                overlay_src.add_probe(Gst.PadProbeType.BUFFER, self.on_overlay_buf)
         self._connect_bus()
+
+    def on_overlay_buf(self, pad, info):
+        if self.dumped_frame or self.drew_frames < 8:
+            return Gst.PadProbeReturn.OK
+        with self.lock:
+            n = len(self.boxes)
+        if n == 0:
+            return Gst.PadProbeReturn.OK
+        buf = info.get_buffer()
+        if buf is None:
+            return Gst.PadProbeReturn.OK
+        data = buffer_bytes(buf)
+        w, h = int(self.frame_w), int(self.frame_h)
+        expected = w * h * 4
+        if w <= 0 or h <= 0 or len(data) < expected:
+            return Gst.PadProbeReturn.OK
+        try:
+            from PIL import Image
+
+            img = Image.frombytes("RGB", (w, h), bytes(data[:expected]), "raw", "BGRX")
+            path = "/tmp/jaj-yolo-frame.png"
+            img.save(path)
+            self.dumped_frame = True
+            log(f"wrote overlay snapshot {path} {w}x{h} boxes={n}")
+        except Exception as exc:
+            self.dumped_frame = True
+            log(f"overlay snapshot failed: {exc}")
+        return Gst.PadProbeReturn.OK
 
     def _connect_bus(self) -> None:
         bus = self.pipeline.get_bus()
@@ -473,10 +609,14 @@ class OverlayDemo:
         if self.args.seconds > 0:
             GLib.timeout_add_seconds(self.args.seconds, self.request_stop)
 
+        if self.args.camera:
+            src_line = "  Live IMX219 with SiMa YOLOv8n detections on HDMI."
+        else:
+            src_line = "  Looping clip with live detections on HDMI."
         print(
             "============================================================\n"
             "  ARK Just a Jetson + SiMa.ai YOLOv8n MLA\n"
-            "  Looping clip with live detections on HDMI.\n"
+            f"{src_line}\n"
             "  Leave this terminal open (Ctrl+C stops the demo).\n"
             "============================================================",
             flush=True,
@@ -553,19 +693,30 @@ def main() -> int:
     p.add_argument("--width", type=int, default=int(os.environ.get("JAJ_DEMO_WIDTH", "1280")))
     p.add_argument("--height", type=int, default=int(os.environ.get("JAJ_DEMO_HEIGHT", "720")))
     p.add_argument("--threshold", type=float, default=float(os.environ.get("JAJ_DEMO_THRESHOLD", "0.5")))
-    p.add_argument("--fps", type=int, default=int(os.environ.get("JAJ_DEMO_FPS", "16")))
+    p.add_argument("--fps", type=int, default=int(os.environ.get("JAJ_DEMO_FPS", "0")))
     p.add_argument("--seconds", type=int, default=int(os.environ.get("JAJ_DEMO_SECONDS", "0")))
+    p.add_argument("--camera", action="store_true", help="Live IMX219 instead of the looping clip")
+    p.add_argument("--device", default=os.environ.get("JAJ_VIDEO_DEV", "/dev/video0"))
+    p.add_argument("--dump-frame", action="store_true", help="Write one overlaid PNG to /tmp/jaj-yolo-frame.png")
     args = p.parse_args()
+    if args.fps <= 0:
+        args.fps = 15 if args.camera else 16
 
-    for path in (args.video, args.preproc, args.mla, args.box, args.labels):
+    needed = [args.preproc, args.mla, args.box, args.labels]
+    if not args.camera:
+        needed.append(args.video)
+    for path in needed:
         if not os.path.isfile(path):
             log(f"missing {path}")
             return 1
 
     Gst.init(None)
+    if args.camera:
+        configure_imx219(args.device)
     log(
-        f"display={os.environ.get('DISPLAY')} video={args.video} "
-        f"{args.width}x{args.height} thresh={args.threshold}"
+        f"display={os.environ.get('DISPLAY')} "
+        f"{'camera '+args.device if args.camera else 'video='+args.video} "
+        f"{args.width}x{args.height} fps={args.fps} thresh={args.threshold}"
     )
     return OverlayDemo(args).run()
 

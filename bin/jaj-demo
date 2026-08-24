@@ -167,17 +167,16 @@ run_gst() {
     kill "$fs" 2>/dev/null || true
 }
 
-run_video_detect() {
+run_overlay() {
     require_models
-    [[ -f "$VIDEO" ]] || die "no clip at $VIDEO — drop an H.264 MP4 there or set JAJ_DEMO_VIDEO"
     local py="$PREFIX/bin/jaj-yolo-overlay.py"
     [[ -x "$py" ]] || die "missing $py — re-run scripts/deploy.sh"
     banner
-    log "YOLOv8n MLA overlay on $VIDEO → HDMI ($py)"
+    log "YOLOv8n MLA overlay $* → HDMI ($py)"
     trap 'exit 0' INT TERM
     while true; do
         set +e
-        python3 "$py"
+        python3 "$py" "$@"
         local rc=$?
         set -e
         # 75: clip ended, overlay asked us to restart a fresh process
@@ -194,10 +193,13 @@ run_video_detect() {
     done
 }
 
+run_video_detect() {
+    [[ -f "$VIDEO" ]] || die "no clip at $VIDEO — drop an H.264 MP4 there or set JAJ_DEMO_VIDEO"
+    run_overlay
+}
+
 run_camera_detect() {
-    # SiMa ISP NV12 is currently Y-plane + zero chroma (green split). Show a
-    # real picture from CSI RAW10 instead; MLA overlay can return once ISP is fixed.
-    run_camera
+    run_overlay --camera
 }
 
 run_camera() {
