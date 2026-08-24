@@ -2,13 +2,12 @@
 
 HDMI object detection on an [ARK Just a Jetson](https://arkelectron.com/product/ark-just-a-jetson/) carrier with a [SiMa.ai Modalix](https://sima.ai) SoM and an IMX219 CSI camera.
 
-Live camera HDMI uses **CSI RAW10 (RGGB) software debayer** (`jaj-cam-preview`). SiMa’s libcamera ISP currently emits NV12 with empty chroma (static + green). The preview:
+Live camera HDMI uses **IMX219 analog-binned 1640×1232 RAW10** (`jaj-cam-preview`, ~30 fps). SiMa’s ARM ISP has no `imx219.yaml` and its NV12 is not usable. The preview:
 
-- sets IMX219 `exposure=1600` and `analogue_gain=48` (the subdev often boots at exposure=4 / gain=0)
-- unpacks MIPI RAW10, 2×2-bins RGGB, gray-world AWB, gamma 2.2
-- blits with the X server’s real pixel layout and `XSync` so the client does not crash
+- programs CSI DV-timings and captures RG10 at ~60 fps on a dedicated thread
+- 2×2-debayers (default BGGR; keys 1–4 switch the Bayer phase), gray-world AWB, gamma 2.2, auto exposure
 
-Override with `JAJ_EXPOSURE`, `JAJ_AGAIN`.
+Override with `JAJ_EXPOSURE`, `JAJ_AGAIN`, `JAJ_BAYER=RG|BG|GR|GB`.
 
 The looping-clip path still reuses **SiMa.ai’s Palette GStreamer plugins and the YOLOv8n MLA ELF** from [`pipeline-multichannel`](https://github.com/SiMa-ai/pipeline-multichannel).
 

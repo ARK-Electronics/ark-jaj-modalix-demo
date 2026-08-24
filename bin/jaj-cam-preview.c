@@ -1,35 +1,43 @@
 /*
  * Live IMX219 preview for JAJ + Modalix.
  *
- * SiMa libcamera ISP NV12 has empty chroma. This reads CSI packed RAW10
- * (V4L2 RG10) from /dev/video0, unpacks, 2x2-bins RGGB, applies black
- * level / AWB / gamma, and blits RGB through X11.
+ * SiMa's ARM ISP NV12 is unusable on this IMX219 (no imx219.yaml, AE
+ * sticks at exposure=4 / max gain). This captures analog-binned
+ * 1640x1232 RAW10 (~60 fps CSI), 2x2-debayers on a display thread,
+ * and blits ~30 fps onto HDMI. Capture runs on its own thread so
+ * CSI DMA is not stalled by XPutImage.
  *
- * The imx219 subdev often boots at exposure=4 and analogue_gain=0, which
- * looks like grain. We set sane AE values before streaming.
+ * Keys: q/Esc quit; 1 RGGB  2 BGGR  3 GRBG  4 GBRG
+ * Env:  JAJ_EXPOSURE JAJ_AGAIN JAJ_BAYER=RG|BG|GR|GB JAJ_VIDEO_DEV
  */
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <stdint.h>
 #include <math.h>
 #include <dirent.h>
+#include <pthread.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/select.h>
+#include <sys/time.h>
+#include <sys/ipc.h>
+#include <sys/shm.h>
 #include <linux/videodev2.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <X11/extensions/XShm.h>
 
-#define SRC_W  3280
-#define SRC_H  2464
-#define NBUF   4
-#define OUT_W  (SRC_W / 2)
-#define OUT_H  (SRC_H / 2)
+#define NBUF 8
+#define BL8  16 /* 10-bit black level 64, using MSBs */
+
+enum phase { PH_RGGB = 0, PH_BGGR, PH_GRBG, PH_GBRG };
 
 struct buf {
 	void *start;
@@ -43,6 +51,56 @@ static int xioctl(int fd, unsigned long req, void *arg)
 		r = ioctl(fd, req, arg);
 	} while (r == -1 && errno == EINTR);
 	return r;
+}
+
+struct capture {
+	int fd;
+	struct buf *bufs;
+	unsigned nbuf;
+	size_t raw_bytes;
+	uint8_t *latest;
+	pthread_mutex_t lock;
+	volatile int have;
+	volatile int stop;
+	volatile unsigned captured;
+};
+
+static void *capture_thread(void *arg)
+{
+	struct capture *c = arg;
+	while (!c->stop) {
+		fd_set rfds;
+		FD_ZERO(&rfds);
+		FD_SET(c->fd, &rfds);
+		struct timeval tv = { .tv_sec = 0, .tv_usec = 20000 };
+		int sel = select(c->fd + 1, &rfds, NULL, NULL, &tv);
+		if (sel < 0) {
+			if (errno == EINTR)
+				continue;
+			break;
+		}
+		if (!FD_ISSET(c->fd, &rfds))
+			continue;
+		struct v4l2_buffer b;
+		memset(&b, 0, sizeof(b));
+		b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+		b.memory = V4L2_MEMORY_MMAP;
+		if (xioctl(c->fd, VIDIOC_DQBUF, &b) < 0) {
+			if (errno == EAGAIN)
+				continue;
+			break;
+		}
+		if (b.index < c->nbuf) {
+			pthread_mutex_lock(&c->lock);
+			memcpy(c->latest, c->bufs[b.index].start, c->raw_bytes);
+			c->have = 1;
+			c->captured++;
+			pthread_mutex_unlock(&c->lock);
+		}
+		if (xioctl(c->fd, VIDIOC_QBUF, &b) < 0)
+			break;
+	}
+	return NULL;
 }
 
 static int xerr(Display *dpy, XErrorEvent *e)
@@ -113,6 +171,32 @@ static int env_int(const char *name, int fallback)
 	return atoi(s);
 }
 
+static enum phase parse_phase(void)
+{
+	const char *s = getenv("JAJ_BAYER");
+	if (!s || !*s)
+		return PH_BGGR;
+	if (!strcasecmp(s, "RG") || !strcasecmp(s, "RGGB"))
+		return PH_RGGB;
+	if (!strcasecmp(s, "BG") || !strcasecmp(s, "BGGR"))
+		return PH_BGGR;
+	if (!strcasecmp(s, "GR") || !strcasecmp(s, "GRBG"))
+		return PH_GRBG;
+	if (!strcasecmp(s, "GB") || !strcasecmp(s, "GBRG"))
+		return PH_GBRG;
+	return PH_BGGR;
+}
+
+static const char *phase_name(enum phase p)
+{
+	switch (p) {
+	case PH_RGGB: return "RGGB";
+	case PH_BGGR: return "BGGR";
+	case PH_GRBG: return "GRBG";
+	default:      return "GBRG";
+	}
+}
+
 static void build_gamma(uint8_t *lut, float gamma)
 {
 	for (int i = 0; i < 256; i++) {
@@ -126,89 +210,173 @@ static void build_gamma(uint8_t *lut, float gamma)
 	}
 }
 
+static int clampi(int v, int lo, int hi)
+{
+	if (v < lo)
+		return lo;
+	if (v > hi)
+		return hi;
+	return v;
+}
+
+static int video_is_binned(const char *dev)
+{
+	int fd = open(dev, O_RDWR);
+	struct v4l2_format fmt;
+	int ok = 0;
+	if (fd < 0)
+		return 0;
+	memset(&fmt, 0, sizeof(fmt));
+	fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	if (xioctl(fd, VIDIOC_G_FMT, &fmt) == 0 &&
+	    fmt.fmt.pix.width == 1640 && fmt.fmt.pix.height == 1232 &&
+	    fmt.fmt.pix.pixelformat == v4l2_fourcc('R', 'G', '1', '0'))
+		ok = 1;
+	close(fd);
+	return ok;
+}
+
 /*
- * CSI-2 packed RAW10: 4 pixels / 5 bytes.
- * 2x2 RGGB bin -> RGB. AWB scales are Q8 (256 = 1.0).
+ * Analog-binned 1640x1232. SiMa CSI only locks if DV-timings are the
+ * interlaced BT values libcamera programs (query-after-S_FMT returns
+ * progressive and then STREAMON times out).
  */
-static void debayer_frame(const uint8_t *src, int bpl,
-			  uint8_t *dst, int dst_bpl, int bpp,
-			  int rshift, int gshift, int bshift,
-			  int byte_order, const uint8_t *gamma,
-			  int rs, int gs, int bs,
-			  uint64_t *sum_r, uint64_t *sum_g, uint64_t *sum_b)
+static int configure_binned_mode(const char *dev)
+{
+	if (video_is_binned(dev)) {
+		fprintf(stderr, "video0 already 1640x1232 RG10\n");
+		return 0;
+	}
+	fprintf(stderr, "init IMX219 1640x1232 analog-bin + CSI DV-timings...\n");
+	int st = system(
+		"media-ctl -d /dev/media0 -V '\"imx219 6-0010\":0[fmt:SRGGB10_1X10/1640x1232 field:none]' && "
+		"v4l2-ctl -d /dev/v4l-subdev1 --set-dv-bt-timings="
+		"width=1640,height=1232,interlaced=1,polarities=0,pixelclock=456000000,"
+		"hfp=16,hs=16,hbp=200,vfp=15,vs=2,vbp=2,il_vfp=2,il_vs=0,il_vbp=0 && "
+		"media-ctl -d /dev/media0 -V '\"csidev-40c3000.csi\":0[fmt:SRGGB10_1X10/1640x1232 field:none]' && "
+		"media-ctl -d /dev/media0 -V '\"csidev-40c3000.csi\":1[fmt:SRGGB10_1X10/1640x1232 field:none]' && "
+		"media-ctl -d /dev/media0 -V '\"vdma.1\":0[fmt:SRGGB10_1X10/1640x1232 field:none]' && "
+		"media-ctl -d /dev/media0 -V '\"vdma.1\":4[fmt:SRGGB10_1X10/1640x1232 field:none]'"
+	);
+	if (st != 0)
+		fprintf(stderr, "pipeline init returned %d\n", st);
+	return st;
+}
+
+static void unpack_raw10_msb(const uint8_t *src, int w, int h, int bpl, uint8_t *dst)
+{
+	for (int y = 0; y < h; y++) {
+		const uint8_t *s = src + (size_t)y * (size_t)bpl;
+		uint8_t *d = dst + (size_t)y * (size_t)w;
+		for (int x = 0; x < w; x += 4) {
+			int gi = (x >> 2) * 5;
+			int v;
+			v = (int)s[gi] - BL8;
+			d[x] = (uint8_t)(v < 0 ? 0 : v);
+			if (x + 1 < w) {
+				v = (int)s[gi + 1] - BL8;
+				d[x + 1] = (uint8_t)(v < 0 ? 0 : v);
+			}
+			if (x + 2 < w) {
+				v = (int)s[gi + 2] - BL8;
+				d[x + 2] = (uint8_t)(v < 0 ? 0 : v);
+			}
+			if (x + 3 < w) {
+				v = (int)s[gi + 3] - BL8;
+				d[x + 3] = (uint8_t)(v < 0 ? 0 : v);
+			}
+		}
+	}
+}
+
+static inline void store_px(uint8_t *drow, int x, int bpp, int bo,
+			    unsigned long pixel)
+{
+	int dx = x * (bpp / 8);
+	if (bpp >= 32) {
+		if (bo == LSBFirst) {
+			drow[dx + 0] = (uint8_t)pixel;
+			drow[dx + 1] = (uint8_t)(pixel >> 8);
+			drow[dx + 2] = (uint8_t)(pixel >> 16);
+			drow[dx + 3] = (uint8_t)(pixel >> 24);
+		} else {
+			drow[dx + 0] = (uint8_t)(pixel >> 24);
+			drow[dx + 1] = (uint8_t)(pixel >> 16);
+			drow[dx + 2] = (uint8_t)(pixel >> 8);
+			drow[dx + 3] = (uint8_t)pixel;
+		}
+	} else {
+		if (bo == LSBFirst) {
+			drow[dx + 0] = (uint8_t)pixel;
+			drow[dx + 1] = (uint8_t)(pixel >> 8);
+			drow[dx + 2] = (uint8_t)(pixel >> 16);
+		} else {
+			drow[dx + 0] = (uint8_t)(pixel >> 16);
+			drow[dx + 1] = (uint8_t)(pixel >> 8);
+			drow[dx + 2] = (uint8_t)pixel;
+		}
+	}
+}
+
+static inline unsigned apply_cs(unsigned v, int scale, const uint8_t *gamma)
+{
+	v = (v * (unsigned)scale) >> 8;
+	if (v > 255)
+		v = 255;
+	return gamma[v];
+}
+
+/*
+ * 2x2 analog-bin already averaged 4 photosites. One more 2x2 CFA bin
+ * gives 820x616 RGB; we replicate 2x into the 1640x1232 XImage so HDMI
+ * is filled without a second filter pass.
+ */
+static void debayer_bin2(const uint8_t *bayer, int w, int h,
+			 uint8_t *dst, int dst_bpl, int bpp,
+			 int rshift, int gshift, int bshift, int bo,
+			 const uint8_t *gamma, int rs, int gs, int bs,
+			 enum phase phase,
+			 uint64_t *sum_r, uint64_t *sum_g, uint64_t *sum_b)
 {
 	uint64_t sr = 0, sg = 0, sb = 0;
-	for (int y = 0; y < OUT_H; y++) {
-		const uint8_t *row0 = src + (size_t)(y * 2) * (size_t)bpl;
-		const uint8_t *row1 = src + (size_t)(y * 2 + 1) * (size_t)bpl;
-		uint8_t *drow = dst + (size_t)y * (size_t)dst_bpl;
-		for (int x = 0; x < OUT_W; x++) {
-			int bx = x * 2;
-			int gi = (bx / 4) * 5;
-			int off = bx & 3;
-			int ls = off * 2;
-			unsigned r10 = ((unsigned)row0[gi + off] << 2) | ((row0[gi + 4] >> ls) & 3);
-			unsigned g10a = ((unsigned)row0[gi + off + 1] << 2) | ((row0[gi + 4] >> (ls + 2)) & 3);
-			unsigned g10b = ((unsigned)row1[gi + off] << 2) | ((row1[gi + 4] >> ls) & 3);
-			unsigned b10 = ((unsigned)row1[gi + off + 1] << 2) | ((row1[gi + 4] >> (ls + 2)) & 3);
-			unsigned g10 = (g10a + g10b) >> 1;
-			if (r10 > 64)
-				r10 -= 64;
-			else
-				r10 = 0;
-			if (g10 > 64)
-				g10 -= 64;
-			else
-				g10 = 0;
-			if (b10 > 64)
-				b10 -= 64;
-			else
-				b10 = 0;
-			unsigned r = (r10 * 255u) / 959u;
-			unsigned g = (g10 * 255u) / 959u;
-			unsigned b = (b10 * 255u) / 959u;
-			r = (r * (unsigned)rs) >> 8;
-			g = (g * (unsigned)gs) >> 8;
-			b = (b * (unsigned)bs) >> 8;
-			if (r > 255)
-				r = 255;
-			if (g > 255)
-				g = 255;
-			if (b > 255)
-				b = 255;
-			r = gamma[r];
-			g = gamma[g];
-			b = gamma[b];
+	int out_h = h & ~1;
+	int out_w = w & ~1;
+	for (int y = 0; y < out_h; y += 2) {
+		const uint8_t *row0 = bayer + (size_t)y * (size_t)w;
+		const uint8_t *row1 = row0 + w;
+		uint8_t *d0 = dst + (size_t)y * (size_t)dst_bpl;
+		uint8_t *d1 = d0 + dst_bpl;
+		for (int x = 0; x < out_w; x += 2) {
+			unsigned p00 = row0[x], p01 = row0[x + 1];
+			unsigned p10 = row1[x], p11 = row1[x + 1];
+			unsigned r, g, b;
+			switch (phase) {
+			case PH_RGGB:
+				r = p00; g = (p01 + p10) >> 1; b = p11;
+				break;
+			case PH_BGGR:
+				b = p00; g = (p01 + p10) >> 1; r = p11;
+				break;
+			case PH_GRBG:
+				g = (p00 + p11) >> 1; r = p01; b = p10;
+				break;
+			default:
+				g = (p00 + p11) >> 1; b = p01; r = p10;
+				break;
+			}
+			r = apply_cs(r, rs, gamma);
+			g = apply_cs(g, gs, gamma);
+			b = apply_cs(b, bs, gamma);
 			sr += r;
 			sg += g;
 			sb += b;
 			unsigned long pixel = ((unsigned long)r << rshift) |
 					      ((unsigned long)g << gshift) |
 					      ((unsigned long)b << bshift);
-			int dx = x * (bpp / 8);
-			if (bpp >= 32) {
-				if (byte_order == LSBFirst) {
-					drow[dx + 0] = (uint8_t)(pixel);
-					drow[dx + 1] = (uint8_t)(pixel >> 8);
-					drow[dx + 2] = (uint8_t)(pixel >> 16);
-					drow[dx + 3] = (uint8_t)(pixel >> 24);
-				} else {
-					drow[dx + 0] = (uint8_t)(pixel >> 24);
-					drow[dx + 1] = (uint8_t)(pixel >> 16);
-					drow[dx + 2] = (uint8_t)(pixel >> 8);
-					drow[dx + 3] = (uint8_t)(pixel);
-				}
-			} else {
-				if (byte_order == LSBFirst) {
-					drow[dx + 0] = (uint8_t)(pixel);
-					drow[dx + 1] = (uint8_t)(pixel >> 8);
-					drow[dx + 2] = (uint8_t)(pixel >> 16);
-				} else {
-					drow[dx + 0] = (uint8_t)(pixel >> 16);
-					drow[dx + 1] = (uint8_t)(pixel >> 8);
-					drow[dx + 2] = (uint8_t)(pixel);
-				}
-			}
+			store_px(d0, x, bpp, bo, pixel);
+			store_px(d0, x + 1, bpp, bo, pixel);
+			store_px(d1, x, bpp, bo, pixel);
+			store_px(d1, x + 1, bpp, bo, pixel);
 		}
 	}
 	*sum_r = sr;
@@ -219,11 +387,31 @@ static void debayer_frame(const uint8_t *src, int bpl,
 int main(void)
 {
 	const char *dev = getenv("JAJ_VIDEO_DEV") ? getenv("JAJ_VIDEO_DEV") : "/dev/video0";
-	int exposure = env_int("JAJ_EXPOSURE", 1600);
-	int again = env_int("JAJ_AGAIN", 48);
+	int exposure = env_int("JAJ_EXPOSURE", 900);
+	int again = env_int("JAJ_AGAIN", 40);
 	int dgain = env_int("JAJ_DGAIN", 256);
+	enum phase phase = parse_phase();
+	int exp_min = 4, exp_max = 1700, gain_min = 0, gain_max = 232;
+
+	configure_binned_mode(dev);
+
 	int sfd = open_imx219_subdev();
 	if (sfd >= 0) {
+		struct v4l2_queryctrl q;
+		memset(&q, 0, sizeof(q));
+		q.id = V4L2_CID_EXPOSURE;
+		if (xioctl(sfd, VIDIOC_QUERYCTRL, &q) == 0) {
+			exp_min = q.minimum;
+			exp_max = q.maximum;
+		}
+		memset(&q, 0, sizeof(q));
+		q.id = V4L2_CID_ANALOGUE_GAIN;
+		if (xioctl(sfd, VIDIOC_QUERYCTRL, &q) == 0) {
+			gain_min = q.minimum;
+			gain_max = q.maximum;
+		}
+		exposure = clampi(exposure, exp_min, exp_max);
+		again = clampi(again, gain_min, gain_max);
 		set_ctrl(sfd, V4L2_CID_EXPOSURE, exposure);
 		set_ctrl(sfd, V4L2_CID_ANALOGUE_GAIN, again);
 #ifdef V4L2_CID_DIGITAL_GAIN
@@ -231,7 +419,8 @@ int main(void)
 #else
 		(void)dgain;
 #endif
-		fprintf(stderr, "sensor exposure=%d analogue_gain=%d\n", exposure, again);
+		fprintf(stderr, "sensor exposure=%d analogue_gain=%d bayer=%s\n",
+			exposure, again, phase_name(phase));
 	} else {
 		fprintf(stderr, "warning: could not find imx219 subdev for exposure/gain\n");
 	}
@@ -245,19 +434,32 @@ int main(void)
 	struct v4l2_format fmt;
 	memset(&fmt, 0, sizeof(fmt));
 	fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-	fmt.fmt.pix.width = SRC_W;
-	fmt.fmt.pix.height = SRC_H;
-	fmt.fmt.pix.pixelformat = v4l2_fourcc('R', 'G', '1', '0');
-	fmt.fmt.pix.field = V4L2_FIELD_NONE;
-	if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
-		perror("VIDIOC_S_FMT");
+	if (xioctl(fd, VIDIOC_G_FMT, &fmt) < 0) {
+		perror("VIDIOC_G_FMT");
 		return 1;
 	}
+	int src_w = (int)fmt.fmt.pix.width;
+	int src_h = (int)fmt.fmt.pix.height;
 	int bpl = (int)fmt.fmt.pix.bytesperline;
-	if (bpl < (SRC_W * 10) / 8)
-		bpl = (SRC_W * 10) / 8;
-	fprintf(stderr, "capture %dx%d RG10 bpl=%d size=%u\n",
-		fmt.fmt.pix.width, fmt.fmt.pix.height, bpl, fmt.fmt.pix.sizeimage);
+	if (src_w < 64 || src_h < 64) {
+		fmt.fmt.pix.width = 1640;
+		fmt.fmt.pix.height = 1232;
+		fmt.fmt.pix.pixelformat = v4l2_fourcc('R', 'G', '1', '0');
+		fmt.fmt.pix.field = V4L2_FIELD_NONE;
+		if (xioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
+			perror("VIDIOC_S_FMT");
+			return 1;
+		}
+		src_w = (int)fmt.fmt.pix.width;
+		src_h = (int)fmt.fmt.pix.height;
+		bpl = (int)fmt.fmt.pix.bytesperline;
+	}
+	if (bpl < (src_w * 10) / 8)
+		bpl = (src_w * 10) / 8;
+	int out_w = src_w;
+	int out_h = src_h;
+	fprintf(stderr, "capture %dx%d RG10 bpl=%d size=%u → preview %dx%d\n",
+		src_w, src_h, bpl, fmt.fmt.pix.sizeimage, out_w, out_h);
 
 	struct v4l2_requestbuffers req;
 	memset(&req, 0, sizeof(req));
@@ -298,7 +500,7 @@ int main(void)
 	enum v4l2_buf_type type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	if (xioctl(fd, VIDIOC_STREAMON, &type) < 0) {
 		perror("VIDIOC_STREAMON");
-		fprintf(stderr, "hint: start libcamera once (cam -l) if the CSI pads are 0x0\n");
+		fprintf(stderr, "hint: cam init may have failed — see /tmp/jaj-cam-init.log\n");
 		return 1;
 	}
 
@@ -343,15 +545,55 @@ int main(void)
 			break;
 	}
 
-	int dst_bpl = (bpp >= 32) ? (OUT_W * 4) : (((OUT_W * 3) + 3) & ~3);
-	char *ximg_data = calloc(1, (size_t)dst_bpl * OUT_H);
-	if (!ximg_data)
-		return 1;
-	XImage *ximg = XCreateImage(dpy, vis, (unsigned)depth, ZPixmap, 0,
-				    ximg_data, OUT_W, OUT_H, 32, dst_bpl);
+	int dst_bpl = (bpp >= 32) ? (out_w * 4) : (((out_w * 3) + 3) & ~3);
+	size_t img_bytes = (size_t)dst_bpl * (size_t)out_h;
+	/* SM768 hangs inside XShmPutImage after a frame or two. */
+	int use_shm = 0 && XShmQueryExtension(dpy);
+	XShmSegmentInfo shminfo;
+	char *ximg_data = NULL;
+	XImage *ximg = NULL;
+	memset(&shminfo, 0, sizeof(shminfo));
+	if (use_shm) {
+		ximg = XShmCreateImage(dpy, vis, (unsigned)depth, ZPixmap, NULL,
+				       &shminfo, out_w, out_h);
+		if (ximg) {
+			shminfo.shmid = shmget(IPC_PRIVATE, (size_t)ximg->bytes_per_line * out_h,
+					       IPC_CREAT | 0777);
+			if (shminfo.shmid >= 0) {
+				shminfo.shmaddr = ximg->data = shmat(shminfo.shmid, 0, 0);
+				shminfo.readOnly = False;
+				if (ximg->data == (char *)-1 || !XShmAttach(dpy, &shminfo)) {
+					if (ximg->data && ximg->data != (char *)-1)
+						shmdt(ximg->data);
+					shmctl(shminfo.shmid, IPC_RMID, NULL);
+					ximg->data = NULL;
+					XDestroyImage(ximg);
+					ximg = NULL;
+					use_shm = 0;
+				} else {
+					shmctl(shminfo.shmid, IPC_RMID, NULL);
+					memset(ximg->data, 0, (size_t)ximg->bytes_per_line * out_h);
+				}
+			} else {
+				XDestroyImage(ximg);
+				ximg = NULL;
+				use_shm = 0;
+			}
+		} else {
+			use_shm = 0;
+		}
+	}
 	if (!ximg) {
-		fprintf(stderr, "XCreateImage failed (depth=%d bpp=%d)\n", depth, bpp);
-		return 1;
+		use_shm = 0;
+		ximg_data = calloc(1, img_bytes);
+		if (!ximg_data)
+			return 1;
+		ximg = XCreateImage(dpy, vis, (unsigned)depth, ZPixmap, 0,
+				    ximg_data, out_w, out_h, 32, dst_bpl);
+		if (!ximg) {
+			fprintf(stderr, "XCreateImage failed (depth=%d bpp=%d)\n", depth, bpp);
+			return 1;
+		}
 	}
 	ximg->byte_order = ImageByteOrder(dpy);
 	ximg->bitmap_bit_order = BitmapBitOrder(dpy);
@@ -360,33 +602,55 @@ int main(void)
 	XSetForeground(dpy, gc, BlackPixel(dpy, screen));
 	XFillRectangle(dpy, win, gc, 0, 0, sw, sh);
 
-	int ox = (int)(sw > (unsigned)OUT_W ? (sw - (unsigned)OUT_W) / 2 : 0);
-	int oy = (int)(sh > (unsigned)OUT_H ? (sh - (unsigned)OUT_H) / 2 : 0);
+	int vis_w = out_w;
+	int vis_h = out_h;
+	int src_x = 0, src_y = 0;
+	int ox = (int)(sw > (unsigned)out_w ? (sw - (unsigned)out_w) / 2 : 0);
+	int oy = (int)(sh > (unsigned)out_h ? (sh - (unsigned)out_h) / 2 : 0);
+	if ((unsigned)out_w > sw) {
+		src_x = (out_w - (int)sw) / 2;
+		vis_w = (int)sw;
+		ox = 0;
+	}
+	if ((unsigned)out_h > sh) {
+		src_y = (out_h - (int)sh) / 2;
+		vis_h = (int)sh;
+		oy = 0;
+	}
+
 	int xfd = ConnectionNumber(dpy);
 	uint8_t gamma[256];
 	build_gamma(gamma, 2.2f);
 	int rs = 256, gs = 256, bs = 256;
 	unsigned frame = 0;
+	uint8_t *raw8 = malloc((size_t)src_w * (size_t)src_h);
+	uint8_t *raw_copy = malloc((size_t)bpl * (size_t)src_h + 64);
+	uint8_t *snap = malloc((size_t)bpl * (size_t)src_h + 64);
+	if (!raw8 || !raw_copy || !snap)
+		return 1;
 
-	fprintf(stderr, "preview %dx%d from %s (X depth=%d bpp=%d) — press q to quit\n",
-		OUT_W, OUT_H, dev, depth, bpp);
-	fflush(stderr);
+	struct capture cap = {
+		.fd = fd,
+		.bufs = bufs,
+		.nbuf = nbuf,
+		.raw_bytes = (size_t)bpl * (size_t)src_h,
+		.latest = raw_copy,
+		.lock = PTHREAD_MUTEX_INITIALIZER,
+	};
+	pthread_t cap_thr;
+	if (pthread_create(&cap_thr, NULL, capture_thread, &cap) != 0) {
+		perror("pthread_create");
+		return 1;
+	}
+
+	struct timeval t0;
+	gettimeofday(&t0, NULL);
+	setvbuf(stderr, NULL, _IONBF, 0);
+
+	fprintf(stderr, "preview %dx%d (from %dx%d %s, X depth=%d bpp=%d shm=%d) — q quit, 1-4 bayer\n",
+		out_w, out_h, src_w, src_h, phase_name(phase), depth, bpp, use_shm);
 
 	for (;;) {
-		fd_set rfds;
-		FD_ZERO(&rfds);
-		FD_SET(fd, &rfds);
-		FD_SET(xfd, &rfds);
-		int maxfd = fd > xfd ? fd : xfd;
-		struct timeval tv = { .tv_sec = 0, .tv_usec = 50000 };
-		int sel = select(maxfd + 1, &rfds, NULL, NULL, &tv);
-		if (sel < 0) {
-			if (errno == EINTR)
-				continue;
-			perror("select");
-			break;
-		}
-
 		while (XPending(dpy)) {
 			XEvent ev;
 			XNextEvent(dpy, &ev);
@@ -394,41 +658,54 @@ int main(void)
 				KeySym ks = XLookupKeysym(&ev.xkey, 0);
 				if (ks == XK_q || ks == XK_Escape)
 					goto done;
+				if (ks == XK_1)
+					phase = PH_RGGB;
+				if (ks == XK_2)
+					phase = PH_BGGR;
+				if (ks == XK_3)
+					phase = PH_GRBG;
+				if (ks == XK_4)
+					phase = PH_GBRG;
 			}
-			if (ev.type == Expose)
-				XPutImage(dpy, win, gc, ximg, 0, 0, ox, oy, OUT_W, OUT_H);
+			if (ev.type == Expose) {
+				if (use_shm)
+					XShmPutImage(dpy, win, gc, ximg, src_x, src_y, ox, oy, vis_w, vis_h, False);
+				else
+					XPutImage(dpy, win, gc, ximg, src_x, src_y, ox, oy, vis_w, vis_h);
+			}
 		}
 
-		if (!FD_ISSET(fd, &rfds))
+		int ready = 0;
+		pthread_mutex_lock(&cap.lock);
+		if (cap.have) {
+			memcpy(snap, cap.latest, cap.raw_bytes);
+			cap.have = 0;
+			ready = 1;
+		}
+		pthread_mutex_unlock(&cap.lock);
+		if (!ready) {
+			fd_set xf;
+			FD_ZERO(&xf);
+			FD_SET(xfd, &xf);
+			struct timeval tv = { .tv_sec = 0, .tv_usec = 5000 };
+			select(xfd + 1, &xf, NULL, NULL, &tv);
 			continue;
+		}
 
-		struct v4l2_buffer b;
-		memset(&b, 0, sizeof(b));
-		b.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
-		b.memory = V4L2_MEMORY_MMAP;
-		if (xioctl(fd, VIDIOC_DQBUF, &b) < 0) {
-			if (errno == EAGAIN)
-				continue;
-			perror("VIDIOC_DQBUF");
-			break;
-		}
-		if (b.index >= nbuf) {
-			fprintf(stderr, "bad buffer index %u\n", b.index);
-			break;
-		}
+		unpack_raw10_msb(snap, src_w, src_h, bpl, raw8);
 
 		uint64_t sr, sg, sb;
-		debayer_frame((const uint8_t *)bufs[b.index].start, bpl,
-			      (uint8_t *)ximg->data, ximg->bytes_per_line, ximg->bits_per_pixel,
-			      rshift, gshift, bshift, ximg->byte_order, gamma,
-			      rs, gs, bs, &sr, &sg, &sb);
+		debayer_bin2(raw8, src_w, src_h,
+			     (uint8_t *)ximg->data, ximg->bytes_per_line, ximg->bits_per_pixel,
+			     rshift, gshift, bshift, ximg->byte_order, gamma,
+			     rs, gs, bs, phase, &sr, &sg, &sb);
 
-		if (xioctl(fd, VIDIOC_QBUF, &b) < 0)
-			perror("VIDIOC_QBUF");
+		uint64_t npix = (uint64_t)(src_w / 2) * (uint64_t)(src_h / 2);
+		if (npix < 1)
+			npix = 1;
+		unsigned mean = (unsigned)((sr + sg + sb) / (3 * npix));
 
-		/* Gray-world AWB for the next frame, clamped. */
 		if ((frame & 7u) == 7u) {
-			uint64_t npix = (uint64_t)OUT_W * OUT_H;
 			uint64_t mr = sr / npix, mg = sg / npix, mb = sb / npix;
 			uint64_t m = (mr + mg + mb) / 3;
 			if (mr < 1)
@@ -440,39 +717,70 @@ int main(void)
 			int nrs = (int)((m * 256) / mr);
 			int ngs = (int)((m * 256) / mg);
 			int nbs = (int)((m * 256) / mb);
-			if (nrs < 128)
-				nrs = 128;
-			if (nrs > 512)
-				nrs = 512;
-			if (ngs < 128)
-				ngs = 128;
-			if (ngs > 512)
-				ngs = 512;
-			if (nbs < 128)
-				nbs = 128;
-			if (nbs > 512)
-				nbs = 512;
-			rs = nrs;
-			gs = ngs;
-			bs = nbs;
+			rs = clampi(nrs, 128, 512);
+			gs = clampi(ngs, 128, 512);
+			bs = clampi(nbs, 128, 512);
+
+			if (sfd >= 0) {
+				if (mean < 70) {
+					if (exposure < exp_max)
+						exposure = clampi((exposure * 5) / 4 + 8, exp_min, exp_max);
+					else if (again < gain_max)
+						again = clampi(again + 8, gain_min, gain_max);
+					set_ctrl(sfd, V4L2_CID_EXPOSURE, exposure);
+					set_ctrl(sfd, V4L2_CID_ANALOGUE_GAIN, again);
+				} else if (mean > 170) {
+					if (again > 16)
+						again = clampi(again - 8, gain_min, gain_max);
+					else
+						exposure = clampi((exposure * 3) / 4, exp_min, exp_max);
+					set_ctrl(sfd, V4L2_CID_EXPOSURE, exposure);
+					set_ctrl(sfd, V4L2_CID_ANALOGUE_GAIN, again);
+				}
+			}
 		}
 
-		XPutImage(dpy, win, gc, ximg, 0, 0, ox, oy, OUT_W, OUT_H);
-		if ((++frame & 1u) == 0)
+		if (use_shm)
+			XShmPutImage(dpy, win, gc, ximg, src_x, src_y, ox, oy, vis_w, vis_h, False);
+		else
+			XPutImage(dpy, win, gc, ximg, src_x, src_y, ox, oy, vis_w, vis_h);
+		if ((frame & 3u) == 0)
 			XSync(dpy, False);
 		else
 			XFlush(dpy);
+		++frame;
+		if (frame <= 3)
+			fprintf(stderr, "frame %u put mean=%u\n", frame, mean);
+		if ((frame % 30u) == 0) {
+			struct timeval t1;
+			gettimeofday(&t1, NULL);
+			double dt = (t1.tv_sec - t0.tv_sec) + (t1.tv_usec - t0.tv_usec) / 1e6;
+			double fps = dt > 0.05 ? 30.0 / dt : 0;
+			t0 = t1;
+			fprintf(stderr, "%.1f fps  mean=%u  exp=%d gain=%d  %s\n",
+				fps, mean, exposure, again, phase_name(phase));
+		}
 	}
 
 done:
+	cap.stop = 1;
+	pthread_join(cap_thr, NULL);
 	type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
 	xioctl(fd, VIDIOC_STREAMOFF, &type);
 	if (sfd >= 0)
 		close(sfd);
 	XFreeGC(dpy, gc);
+	if (use_shm) {
+		XShmDetach(dpy, &shminfo);
+		shmdt(shminfo.shmaddr);
+		ximg->data = NULL;
+	}
 	XDestroyImage(ximg);
 	XDestroyWindow(dpy, win);
 	XCloseDisplay(dpy);
+	free(raw8);
+	free(raw_copy);
+	free(snap);
 	close(fd);
 	return 0;
 }

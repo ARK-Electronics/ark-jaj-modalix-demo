@@ -74,8 +74,13 @@ ssh_ "echo '$PASSWORD' | sudo -S bash -c '
 set -e
 install -d $REMOTE_OPT/bin $REMOTE_OPT/share/sima $REMOTE_OPT/share/media
 install -m 0755 $STAGE/bin/jaj-demo $REMOTE_OPT/bin/jaj-demo
-gcc -O2 -Wall -o $REMOTE_OPT/bin/jaj-cam-preview $STAGE/bin/jaj-cam-preview.c -lX11 -lm
-install -m 0755 $REMOTE_OPT/bin/jaj-cam-preview $REMOTE_OPT/bin/jaj-cam-preview
+export DEBIAN_FRONTEND=noninteractive
+if [ ! -f /usr/include/X11/extensions/XShm.h ]; then
+  apt-get install -y libxext-dev >/dev/null
+fi
+gcc -O2 -Wall -o /tmp/jaj-cam-preview $STAGE/bin/jaj-cam-preview.c -lX11 -lXext -lpthread -lm
+install -m 0755 /tmp/jaj-cam-preview $REMOTE_OPT/bin/jaj-cam-preview
+rm -f /tmp/jaj-cam-preview
 install -m 0644 $STAGE/share/sima/* $REMOTE_OPT/share/sima/
 if [ -f $STAGE/share/media/loop.mp4 ]; then
   install -m 0644 $STAGE/share/media/loop.mp4 $REMOTE_OPT/share/media/loop.mp4

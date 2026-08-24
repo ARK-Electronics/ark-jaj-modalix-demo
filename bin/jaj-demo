@@ -185,7 +185,7 @@ run_camera() {
     local bin="$PREFIX/bin/jaj-cam-preview"
     [[ -x "$bin" ]] || die "missing $bin — re-run scripts/deploy.sh"
     banner
-    log "starting software-debayer preview ($bin)"
+    log "starting analog-bin 1640x1232 preview ($bin)"
     exec "$bin"
 }
 
