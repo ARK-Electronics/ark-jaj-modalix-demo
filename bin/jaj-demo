@@ -174,7 +174,24 @@ run_video_detect() {
     [[ -x "$py" ]] || die "missing $py — re-run scripts/deploy.sh"
     banner
     log "YOLOv8n MLA overlay on $VIDEO → HDMI ($py)"
-    exec python3 "$py"
+    trap 'exit 0' INT TERM
+    while true; do
+        set +e
+        python3 "$py"
+        local rc=$?
+        set -e
+        # 75: clip ended, overlay asked us to restart a fresh process
+        if [[ $rc -eq 75 ]]; then
+            log "clip ended — looping"
+            sleep 0.5
+            continue
+        fi
+        if [[ $rc -eq 0 || $rc -eq 130 || $rc -eq 143 ]]; then
+            exit 0
+        fi
+        log "overlay exited $rc — restarting"
+        sleep 1
+    done
 }
 
 run_camera_detect() {

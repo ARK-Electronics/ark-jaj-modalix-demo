@@ -501,12 +501,17 @@ class OverlayDemo:
                 if self.stop_requested or self.had_error:
                     break
                 if self.restart_clip:
-                    time.sleep(0.4)
-                    continue
+                    self._reexec()
+                    return 75
                 break
         finally:
             self._teardown()
         return 1 if self.had_error else 0
+
+    def _reexec(self) -> None:
+        log("restarting process to loop clip")
+        time.sleep(0.8)
+        os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 def setup_display() -> None:
