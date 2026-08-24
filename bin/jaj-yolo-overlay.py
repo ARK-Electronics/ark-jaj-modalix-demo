@@ -9,8 +9,10 @@ composited with cairooverlay onto BGRx and shown with ximagesink.
 from __future__ import annotations
 
 import argparse
+import fcntl
 import math
 import os
+import queue as queue_mod
 import signal
 import struct
 import subprocess
@@ -158,6 +160,22 @@ def configure_imx219(dev: str = "/dev/video0") -> None:
         break
 
 
+def _gain88(name: str, default: float) -> int:
+    try:
+        v = float(os.environ.get(name, str(default)))
+    except ValueError:
+        v = default
+    return max(16, min(1024, int(v * 256.0)))
+
+
+def gst_plugin_path() -> None:
+    prefix = os.environ.get("JAJ_DEMO_PREFIX", "/opt/ark-jaj-demo")
+    extra = os.path.join(prefix, "bin")
+    cur = os.environ.get("GST_PLUGIN_PATH", "")
+    if extra not in cur.split(":"):
+        os.environ["GST_PLUGIN_PATH"] = extra + ((":" + cur) if cur else "")
+
+
 def rounded_rect(cr: cairo.Context, x: float, y: float, w: float, h: float, r: float) -> None:
     r = min(r, w * 0.5, h * 0.5)
     cr.new_sub_path()
@@ -214,6 +232,13 @@ class OverlayDemo:
         self.draw_times: list[float] = []
         self.disp_fps = 0.0
         self.pipeline = None
+        self.mla_pipeline = None
+        self.mla_appsrc = None
+        self.mla_busy = False
+        self.mla_q: queue_mod.Queue = queue_mod.Queue(maxsize=1)
+        self.mla_thread = None
+        self.grab_proc = None
+        self.grab_fd = -1
         self.loop = GLib.MainLoop()
         self.stop_requested = False
         self.had_error = False
@@ -222,15 +247,24 @@ class OverlayDemo:
         self.drew_frames = 0
         self.restart_clip = False
         self.dumped_frame = False
+        # Channel gains after demosaic. Defaults pull IMX219 off cyan/green toward skin.
+        self.gain_r = _gain88("JAJ_RGAIN", 1.18)
+        self.gain_g = _gain88("JAJ_GGAIN", 0.84)
+        self.gain_b = _gain88("JAJ_BGAIN", 1.02)
 
     def pipeline_desc(self) -> str:
         if self.args.camera:
             return self._camera_pipe()
         return self._file_pipe()
 
-    def _display_branch(self) -> str:
+    def _display_branch(self, live: bool = False) -> str:
+        q = (
+            "queue max-size-buffers=1 leaky=downstream max-size-time=0 max-size-bytes=0 name=dispq"
+            if live
+            else "queue max-size-buffers=4 name=dispq"
+        )
         return (
-            "t. ! queue max-size-buffers=4 name=dispq ! "
+            f"t. ! {q} ! "
             "videoconvert ! video/x-raw,format=BGRx ! "
             "cairooverlay name=overlay draw-on-transparent-surface=true ! "
             "ximagesink name=xsink handle-events=false force-aspect-ratio=true sync=false "
@@ -261,32 +295,88 @@ class OverlayDemo:
         )
 
     def _camera_pipe(self) -> str:
-        """Live IMX219 8-bit RGGB. CVU needs SiMa metadata, so NV12 is
-        hardware-encoded and decoded (simaaiencoder → simaaidecoder) before MLA.
-        HDMI shows the camera NV12 (not the re-decoded bitstream)."""
+        """Live IMX219 8-bit RGGB. Drop late CSI frames before demosaic.
+        Crop Bayer with even offsets (odd crop would rotate the mosaic and
+        go magenta). CVU needs SiMa metadata, so NV12 is hardware-encoded
+        then decoded before MLA. HDMI shows the camera NV12."""
         a = self.args
         fps = max(1, a.fps)
-        # 1640x1232 4:3 → 16:9 crop for 1280x720 HDMI.
+        frame_bytes = a.width * a.height * 3
         return (
-            f"v4l2src device={a.device} io-mode=mmap do-timestamp=true ! "
-            f"video/x-bayer,format=rggb,width=1640,height=1232 ! "
-            f"bayer2rgb ! videoconvert ! "
-            f"gamma gamma=2.2 ! videobalance contrast=1.2 brightness=0.04 ! "
-            f"videocrop top=155 bottom=155 ! "
-            f"videoscale method=1 ! videorate skip-to-first=true ! "
-            f"video/x-raw,format=NV12,width={a.width},height={a.height},framerate={fps}/1 ! "
+            f"fdsrc fd={self.grab_fd} blocksize={frame_bytes} ! "
+            f"rawvideoparse format=rgb width={a.width} height={a.height} "
+            f"framerate={fps}/1 ! "
+            f"videoconvert ! video/x-raw,format=RGBx,width={a.width},height={a.height} ! "
             f"tee name=t "
-            f"{self._display_branch()}"
-            f"t. ! queue max-size-buffers=2 leaky=downstream name=mlq ! "
+            f"{self._display_branch(live=True)}"
+            f"t. ! queue max-size-buffers=1 leaky=downstream max-size-time=0 max-size-bytes=0 name=mlq ! "
+            f"videoconvert ! video/x-raw,format=NV12,width={a.width},height={a.height} ! "
+            f"appsink name=mlasrc emit-signals=true max-buffers=1 drop=true sync=false async=false"
+        )
+
+    def _start_grab(self) -> None:
+        prefix = os.environ.get("JAJ_DEMO_PREFIX", "/opt/ark-jaj-demo")
+        grab = os.path.join(prefix, "bin", "jaj-grab")
+        if not os.path.isfile(grab):
+            raise RuntimeError(f"missing {grab} — re-run scripts/deploy.sh")
+        self.grab_proc = subprocess.Popen(
+            [grab],
+            stdout=subprocess.PIPE,
+            stderr=None,
+        )
+        fd = self.grab_proc.stdout.fileno()
+        flags = fcntl.fcntl(fd, fcntl.F_GETFD)
+        fcntl.fcntl(fd, fcntl.F_SETFD, flags & ~fcntl.FD_CLOEXEC)
+        self.grab_fd = fd
+        log(f"jaj-grab pid={self.grab_proc.pid} fd={fd}")
+
+    def _camera_mla_pipe(self) -> str:
+        a = self.args
+        fps = max(1, a.fps)
+        return (
+            f"appsrc name=mlain is-live=true format=time block=false max-bytes=0 "
+            f"caps=video/x-raw,format=NV12,width={a.width},height={a.height},framerate={fps}/1 ! "
             f"simaaiencoder name=enc enc-width={a.width} enc-height={a.height} "
-            f"enc-fmt=NV12 enc-type=h264 enc-bitrate=3000 enc-frame-rate={fps} "
-            f"enc-profile=main enc-level=4.0 enc-ip-mode=async "
-            f"ip-queue-min-buffers=2 ip-queue-max-buffers=4 ! "
+            f"enc-fmt=NV12 enc-type=h264 enc-bitrate=2500 enc-frame-rate={fps} "
+            f"enc-profile=main enc-level=4.0 enc-ip-mode=async ignore-caps-event=true "
+            f"ip-queue-min-buffers=1 ip-queue-max-buffers=3 ! "
             f"h264parse ! "
             f"simaaidecoder name=decoder sima-allocator-type=2 "
             f"ip-queue-min-buffers=2 ip-queue-max-buffers=4 op-pool-cnt=10 ! "
             f"{self._mla_after_decoder()}"
         )
+
+    def on_cam_sample(self, sink):
+        sample = sink.emit("pull-sample")
+        if sample is None or self.mla_appsrc is None:
+            return Gst.FlowReturn.OK
+        buf = sample.get_buffer()
+        if buf is None:
+            return Gst.FlowReturn.OK
+        if self.mla_q.full():
+            return Gst.FlowReturn.OK
+        try:
+            data = bytes(buf.extract_dup(0, buf.get_size()))
+            self.mla_q.put_nowait((data, buf.pts, buf.dts, buf.duration))
+        except Exception:
+            pass
+        return Gst.FlowReturn.OK
+
+    def _mla_worker(self):
+        while not self.stop_requested:
+            try:
+                data, pts, dts, duration = self.mla_q.get(timeout=0.25)
+            except queue_mod.Empty:
+                continue
+            if self.mla_appsrc is None:
+                continue
+            buf = Gst.Buffer.new_wrapped(data)
+            buf.pts = pts
+            buf.dts = dts
+            buf.duration = duration
+            ret = self.mla_appsrc.emit("push-buffer", buf)
+            if ret != Gst.FlowReturn.OK and self.inferences < 4:
+                log(f"appsrc push {ret}")
 
     def on_probe(self, pad, info):
         buf = info.get_buffer()
@@ -304,6 +394,7 @@ class OverlayDemo:
             self.infer_times = [t for t in self.infer_times if t >= cutoff]
             self.infer_fps = float(len(self.infer_times))
             self.got_boxes = self.got_boxes or bool(data)
+            self.mla_busy = False
         if self.inferences <= 3 or self.inferences % 40 == 0:
             summary = ", ".join(f"{b[6]} {b[4]:.2f}" for b in boxes[:6]) or "none"
             log(f"infer #{self.inferences} boxes={len(boxes)} [{summary}] bytes={len(data)}")
@@ -330,6 +421,8 @@ class OverlayDemo:
         self.drew_frames += 1
         if self.drew_frames == 1:
             log("cairo overlay drawing")
+        elif self.drew_frames % 45 == 0:
+            log(f"hdmi {self.disp_fps:.0f} fps  mla {self.infer_fps:.1f} fps")
         w, h = float(self.frame_w), float(self.frame_h)
         self._draw_hud(cr, w, h, boxes, infer_fps, inferences, timestamp)
         for box in boxes:
@@ -494,6 +587,11 @@ class OverlayDemo:
         self.loop.quit()
 
     def _teardown(self) -> None:
+        if self.mla_pipeline is not None:
+            self.mla_pipeline.set_state(Gst.State.NULL)
+            self.mla_pipeline.get_state(2 * Gst.SECOND)
+            self.mla_pipeline = None
+            self.mla_appsrc = None
         if self.pipeline is None:
             return
         bus = self.pipeline.get_bus()
@@ -504,6 +602,14 @@ class OverlayDemo:
         self.pipeline.set_state(Gst.State.NULL)
         self.pipeline.get_state(2 * Gst.SECOND)
         self.pipeline = None
+        if self.grab_proc is not None:
+            self.grab_proc.terminate()
+            try:
+                self.grab_proc.wait(timeout=1)
+            except Exception:
+                self.grab_proc.kill()
+            self.grab_proc = None
+            self.grab_fd = -1
 
     def _window_ids(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -542,6 +648,8 @@ class OverlayDemo:
     def request_stop(self, *_args) -> bool:
         self.stop_requested = True
         log("stopping")
+        if self.mla_pipeline is not None:
+            self.mla_pipeline.set_state(Gst.State.NULL)
         if self.pipeline is not None:
             self.pipeline.set_state(Gst.State.NULL)
         if self.loop.is_running():
@@ -549,13 +657,29 @@ class OverlayDemo:
         return False
 
     def build(self) -> None:
+        if self.args.camera:
+            self._start_grab()
         desc = self.pipeline_desc()
         log(f"pipeline: {desc}")
         self.pipeline = Gst.parse_launch(desc)
         overlay = self.pipeline.get_by_name("overlay")
         overlay.connect("draw", self.on_draw)
         overlay.connect("caps-changed", self.on_caps)
-        box = self.pipeline.get_by_name("simaai_boxdecode")
+        if self.args.camera:
+            log(
+                f"IMX219 WB r={self.gain_r / 256:.2f} g={self.gain_g / 256:.2f} "
+                f"b={self.gain_b / 256:.2f}"
+            )
+            mla_desc = self._camera_mla_pipe()
+            log(f"mla pipeline: {mla_desc}")
+            self.mla_pipeline = Gst.parse_launch(mla_desc)
+            self.mla_appsrc = self.mla_pipeline.get_by_name("mlain")
+            mlasrc = self.pipeline.get_by_name("mlasrc")
+            mlasrc.set_property("emit-signals", True)
+            mlasrc.connect("new-sample", self.on_cam_sample)
+            box = self.mla_pipeline.get_by_name("simaai_boxdecode")
+        else:
+            box = self.pipeline.get_by_name("simaai_boxdecode")
         src = box.get_static_pad("src")
         if src is None:
             raise RuntimeError("simaaiboxdecode has no src pad")
@@ -607,7 +731,7 @@ class OverlayDemo:
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, self.request_stop)
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.request_stop)
         if self.args.seconds > 0:
-            GLib.timeout_add_seconds(self.args.seconds, self.request_stop)
+            GLib.timeout_add(self.args.seconds * 1000, self.request_stop)
 
         if self.args.camera:
             src_line = "  Live IMX219 with SiMa YOLOv8n detections on HDMI."
@@ -625,6 +749,16 @@ class OverlayDemo:
             while not self.stop_requested:
                 self.restart_clip = False
                 self.build()
+                if self.mla_pipeline is not None:
+                    mret = self.mla_pipeline.set_state(Gst.State.PLAYING)
+                    mok, mstate, _ = self.mla_pipeline.get_state(15 * Gst.SECOND)
+                    log(f"mla pipeline {mret} {mstate.value_nick}")
+                    if mstate != Gst.State.PLAYING:
+                        log("MLA pipeline did not reach PLAYING")
+                        self.had_error = True
+                        break
+                    self.mla_thread = threading.Thread(target=self._mla_worker, daemon=True)
+                    self.mla_thread.start()
                 ret = self.pipeline.set_state(Gst.State.PLAYING)
                 if ret == Gst.StateChangeReturn.FAILURE:
                     log("failed to set PLAYING")
@@ -700,7 +834,7 @@ def main() -> int:
     p.add_argument("--dump-frame", action="store_true", help="Write one overlaid PNG to /tmp/jaj-yolo-frame.png")
     args = p.parse_args()
     if args.fps <= 0:
-        args.fps = 15 if args.camera else 16
+        args.fps = 25 if args.camera else 16
 
     needed = [args.preproc, args.mla, args.box, args.labels]
     if not args.camera:
@@ -710,6 +844,7 @@ def main() -> int:
             log(f"missing {path}")
             return 1
 
+    gst_plugin_path()
     Gst.init(None)
     if args.camera:
         configure_imx219(args.device)

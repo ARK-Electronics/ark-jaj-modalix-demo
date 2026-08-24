@@ -62,7 +62,7 @@ echo "==> Video:  ${VIDEO_SRC:-"(none — camera-only until you drop an MP4 on t
 STAGE=/tmp/ark-jaj-demo-stage
 ssh_ "rm -rf $STAGE && mkdir -p $STAGE/share/sima $STAGE/share/media $STAGE/bin $STAGE/desktop $STAGE/systemd $STAGE/lightdm"
 
-scp_ "$REPO_DIR/bin/jaj-demo" "$REPO_DIR/bin/jaj-cam-preview.c" "$REPO_DIR/bin/jaj-yolo-overlay.py" "$BOARD:$STAGE/bin/"
+scp_ "$REPO_DIR/bin/jaj-demo" "$REPO_DIR/bin/jaj-cam-preview.c" "$REPO_DIR/bin/jaj-yolo-overlay.py" "$REPO_DIR/bin/jaj-color.c" "$REPO_DIR/bin/jaj-grab.c" "$BOARD:$STAGE/bin/"
 scp_ "$REPO_DIR/share/sima/"*.json "$REPO_DIR/share/sima/"*.names "$BOARD:$STAGE/share/sima/"
 scp_ "$ELF_SRC" "$BOARD:$STAGE/share/sima/yolo_v8n_stage1_mla.elf"
 [[ -n "$VIDEO_SRC" ]] && scp_ "$VIDEO_SRC" "$BOARD:$STAGE/share/media/loop.mp4"
@@ -82,6 +82,13 @@ fi
 gcc -O2 -Wall -o /tmp/jaj-cam-preview $STAGE/bin/jaj-cam-preview.c -lX11 -lXext -lpthread -lm
 install -m 0755 /tmp/jaj-cam-preview $REMOTE_OPT/bin/jaj-cam-preview
 rm -f /tmp/jaj-cam-preview
+gcc -O2 -Wall -fPIC -shared -o /tmp/libgstjajcolor.so $STAGE/bin/jaj-color.c \
+  \$(pkg-config --cflags --libs gstreamer-1.0 gstreamer-base-1.0) -lm
+install -m 0755 /tmp/libgstjajcolor.so $REMOTE_OPT/bin/libgstjajcolor.so
+rm -f /tmp/libgstjajcolor.so
+gcc -O2 -Wall -o /tmp/jaj-grab $STAGE/bin/jaj-grab.c
+install -m 0755 /tmp/jaj-grab $REMOTE_OPT/bin/jaj-grab
+rm -f /tmp/jaj-grab
 install -m 0644 $STAGE/share/sima/* $REMOTE_OPT/share/sima/
 if [ -f $STAGE/share/media/loop.mp4 ]; then
   install -m 0644 $STAGE/share/media/loop.mp4 $REMOTE_OPT/share/media/loop.mp4

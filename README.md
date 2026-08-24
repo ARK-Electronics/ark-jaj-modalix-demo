@@ -15,7 +15,7 @@ IMX219 RGGB 1640×1232 ──► bayer2rgb ──► NV12 1280×720
                      └──── boxdecode ◄── CVU/MLA YOLOv8n
 ```
 
-Override exposure/gain with `JAJ_EXPOSURE`, `JAJ_AGAIN`. Preview-only (no MLA) is `jaj-demo camera`. The looping-clip path is `jaj-demo video-detect`.
+Override exposure/gain with `JAJ_EXPOSURE`, `JAJ_AGAIN`. Live frames are grabbed in C (`jaj-grab`: black-level 16, 2× gain, 2×2 demosaic) so HDMI stays around camera rate instead of GStreamer `bayer2rgb`. Preview-only (no MLA) is `jaj-demo camera`. The looping-clip path is `jaj-demo video-detect`.
 
 ## Hardware
 
