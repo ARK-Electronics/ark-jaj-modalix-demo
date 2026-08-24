@@ -285,12 +285,13 @@ static void unpack_raw10_msb(const uint8_t *src, int w, int h, int bpl, uint8_t 
 			int v;
 			v = (int)s[gi] - BL8;
 			d[x] = (uint8_t)(v < 0 ? 0 : v);
-			v = (int)s[gi + 1] - BL8;
-			d[x + 1] = (uint8_t)(v < 0 ? 0 : v);
 			v = (int)s[gi + 2] - BL8;
 			d[x + 2] = (uint8_t)(v < 0 ? 0 : v);
 			v = (int)s[gi + 3] - BL8;
 			d[x + 3] = (uint8_t)(v < 0 ? 0 : v);
+			/* s[gi+1] is a near-constant pad (vertical lines if used).
+			 * Copy the same-CFA sample two pixels over. */
+			d[x + 1] = d[x + 3];
 		}
 		for (; x < w; x++)
 			d[x] = 0;
@@ -334,86 +335,92 @@ static inline unsigned apply_cs(unsigned v, int scale, const uint8_t *gamma)
 	return gamma[v];
 }
 
-/* Bilinear demosaic. phase selects the color at (0,0). */
-static void debayer_bilinear(const uint8_t *bayer, int w, int h,
-			     uint8_t *dst, int dst_bpl, int bpp,
-			     int rshift, int gshift, int bshift, int bo,
+/* 2x2 CFA bin to packed RGB888 at w/2 x h/2. */
+static void debayer_bin2_rgb(const uint8_t *bayer, int w, int h,
+			     uint8_t *rgb, enum phase phase,
 			     const uint8_t *gamma, int rs, int gs, int bs,
-			     enum phase phase,
 			     uint64_t *sum_r, uint64_t *sum_g, uint64_t *sum_b)
 {
 	uint64_t sr = 0, sg = 0, sb = 0;
-	for (int y = 1; y < h - 1; y++) {
-		const uint8_t *pmid = bayer + (size_t)y * (size_t)w;
-		const uint8_t *pup = pmid - w;
-		const uint8_t *pdn = pmid + w;
-		uint8_t *drow = dst + (size_t)y * (size_t)dst_bpl;
-		int yodd = y & 1;
-		for (int x = 1; x < w - 1; x++) {
-			int xodd = x & 1;
-			unsigned p = pmid[x], r, g, b;
-			int kind;
+	int mw = w / 2, mh = h / 2;
+	for (int y = 0; y < mh; y++) {
+		const uint8_t *row0 = bayer + (size_t)(y * 2) * (size_t)w;
+		const uint8_t *row1 = row0 + w;
+		uint8_t *d = rgb + (size_t)y * (size_t)mw * 3;
+		for (int x = 0; x < mw; x++) {
+			int sx = x * 2;
+			unsigned p00 = row0[sx], p01 = row0[sx + 1];
+			unsigned p10 = row1[sx], p11 = row1[sx + 1];
+			unsigned r, g, b;
 			switch (phase) {
 			case PH_RGGB:
-				kind = yodd ? (xodd ? 3 : 2) : (xodd ? 1 : 0);
+				r = p00; g = (p01 + p10) >> 1; b = p11;
 				break;
 			case PH_BGGR:
-				kind = yodd ? (xodd ? 0 : 2) : (xodd ? 1 : 3);
+				b = p00; g = (p01 + p10) >> 1; r = p11;
 				break;
 			case PH_GRBG:
-				kind = yodd ? (xodd ? 2 : 3) : (xodd ? 0 : 1);
+				g = (p00 + p11) >> 1; r = p01; b = p10;
 				break;
 			default:
-				kind = yodd ? (xodd ? 2 : 0) : (xodd ? 3 : 1);
-				break;
-			}
-			switch (kind) {
-			case 0: /* R */
-				r = p;
-				g = (pmid[x - 1] + pmid[x + 1] + pup[x] + pdn[x]) >> 2;
-				b = (pup[x - 1] + pup[x + 1] + pdn[x - 1] + pdn[x + 1]) >> 2;
-				break;
-			case 3: /* B */
-				b = p;
-				g = (pmid[x - 1] + pmid[x + 1] + pup[x] + pdn[x]) >> 2;
-				r = (pup[x - 1] + pup[x + 1] + pdn[x - 1] + pdn[x + 1]) >> 2;
-				break;
-			case 1: /* G on even row */
-				g = p;
-				if (phase == PH_RGGB || phase == PH_GRBG) {
-					r = (pmid[x - 1] + pmid[x + 1]) >> 1;
-					b = (pup[x] + pdn[x]) >> 1;
-				} else {
-					b = (pmid[x - 1] + pmid[x + 1]) >> 1;
-					r = (pup[x] + pdn[x]) >> 1;
-				}
-				break;
-			default: /* G on odd row */
-				g = p;
-				if (phase == PH_RGGB || phase == PH_GRBG) {
-					b = (pmid[x - 1] + pmid[x + 1]) >> 1;
-					r = (pup[x] + pdn[x]) >> 1;
-				} else {
-					r = (pmid[x - 1] + pmid[x + 1]) >> 1;
-					b = (pup[x] + pdn[x]) >> 1;
-				}
+				g = (p00 + p11) >> 1; b = p01; r = p10;
 				break;
 			}
 			r = apply_cs(r, rs, gamma);
 			g = apply_cs(g, gs, gamma);
 			b = apply_cs(b, bs, gamma);
+			d[x * 3 + 0] = (uint8_t)r;
+			d[x * 3 + 1] = (uint8_t)g;
+			d[x * 3 + 2] = (uint8_t)b;
 			sr += r;
 			sg += g;
 			sb += b;
+		}
+	}
+	*sum_r = sr;
+	*sum_g = sg;
+	*sum_b = sb;
+}
+
+static void hblur3_rgb(uint8_t *rgb, int w, int h)
+{
+	uint8_t *tmp = malloc((size_t)w * 3);
+	if (!tmp)
+		return;
+	for (int y = 0; y < h; y++) {
+		uint8_t *row = rgb + (size_t)y * (size_t)w * 3;
+		memcpy(tmp, row, (size_t)w * 3);
+		for (int x = 1; x < w - 1; x++) {
+			for (int c = 0; c < 3; c++) {
+				unsigned s = tmp[(x - 1) * 3 + c] +
+					     (unsigned)tmp[x * 3 + c] * 2u +
+					     tmp[(x + 1) * 3 + c];
+				row[x * 3 + c] = (uint8_t)(s >> 2);
+			}
+		}
+	}
+	free(tmp);
+}
+
+static void scale_rgb_to_ximage(const uint8_t *rgb, int rw, int rh,
+				uint8_t *dst, int dw, int dh, int dst_bpl,
+				int bpp, int bo, int rshift, int gshift, int bshift)
+{
+	for (int y = 0; y < dh; y++) {
+		int sy = y * rh / dh;
+		const uint8_t *srow = rgb + (size_t)sy * (size_t)rw * 3;
+		uint8_t *drow = dst + (size_t)y * (size_t)dst_bpl;
+		for (int x = 0; x < dw; x++) {
+			int sx = x * rw / dw;
+			unsigned r = srow[sx * 3 + 0];
+			unsigned g = srow[sx * 3 + 1];
+			unsigned b = srow[sx * 3 + 2];
 			store_px(drow, x, bpp, bo,
 				 ((unsigned long)r << rshift) |
 				 ((unsigned long)g << gshift) |
 				 ((unsigned long)b << bshift));
 		}
 	}
-	*sum_r = sr;
-	*sum_g = sg;
-	*sum_b = sb;
 }
 
 int main(void)
@@ -488,6 +495,8 @@ int main(void)
 	}
 	if (bpl < (src_w * 10) / 8)
 		bpl = (src_w * 10) / 8;
+	int mid_w = src_w / 2;
+	int mid_h = src_h / 2;
 	int out_w = src_w;
 	int out_h = src_h;
 	fprintf(stderr, "capture %dx%d RG10 bpl=%d size=%u → preview %dx%d\n",
@@ -565,6 +574,18 @@ int main(void)
 	int gshift = mask_shift(vis->green_mask);
 	int bshift = mask_shift(vis->blue_mask);
 
+	/* Fit 4:3 camera into the HDMI framebuffer. Do not crop. */
+	out_h = (int)sh;
+	out_w = src_w * (int)sh / src_h;
+	if (out_w > (int)sw) {
+		out_w = (int)sw;
+		out_h = src_h * (int)sw / src_w;
+	}
+	if (out_w < 2)
+		out_w = 2;
+	if (out_h < 2)
+		out_h = 2;
+
 	Window win = XCreateSimpleWindow(dpy, RootWindow(dpy, screen), 0, 0, sw, sh, 0,
 					 BlackPixel(dpy, screen), BlackPixel(dpy, screen));
 	XStoreName(dpy, win, "JAJ Camera");
@@ -639,16 +660,6 @@ int main(void)
 	int src_x = 0, src_y = 0;
 	int ox = (int)(sw > (unsigned)out_w ? (sw - (unsigned)out_w) / 2 : 0);
 	int oy = (int)(sh > (unsigned)out_h ? (sh - (unsigned)out_h) / 2 : 0);
-	if ((unsigned)out_w > sw) {
-		src_x = (out_w - (int)sw) / 2;
-		vis_w = (int)sw;
-		ox = 0;
-	}
-	if ((unsigned)out_h > sh) {
-		src_y = (out_h - (int)sh) / 2;
-		vis_h = (int)sh;
-		oy = 0;
-	}
 
 	int xfd = ConnectionNumber(dpy);
 	uint8_t gamma[256];
@@ -658,7 +669,8 @@ int main(void)
 	uint8_t *raw8 = malloc((size_t)src_w * (size_t)src_h);
 	uint8_t *raw_copy = malloc((size_t)bpl * (size_t)src_h + 64);
 	uint8_t *snap = malloc((size_t)bpl * (size_t)src_h + 64);
-	if (!raw8 || !raw_copy || !snap)
+	uint8_t *rgb = malloc((size_t)mid_w * (size_t)mid_h * 3);
+	if (!raw8 || !raw_copy || !snap || !rgb)
 		return 1;
 
 	struct capture cap = {
@@ -727,12 +739,14 @@ int main(void)
 		unpack_raw10_msb(snap, src_w, src_h, bpl, raw8);
 
 		uint64_t sr, sg, sb;
-		debayer_bilinear(raw8, src_w, src_h,
-				 (uint8_t *)ximg->data, ximg->bytes_per_line, ximg->bits_per_pixel,
-				 rshift, gshift, bshift, ximg->byte_order, gamma,
-				 rs, gs, bs, phase, &sr, &sg, &sb);
+		debayer_bin2_rgb(raw8, src_w, src_h, rgb, phase, gamma, rs, gs, bs,
+				 &sr, &sg, &sb);
+		hblur3_rgb(rgb, mid_w, mid_h);
+		scale_rgb_to_ximage(rgb, mid_w, mid_h,
+				    (uint8_t *)ximg->data, out_w, out_h, ximg->bytes_per_line,
+				    ximg->bits_per_pixel, ximg->byte_order, rshift, gshift, bshift);
 
-		uint64_t npix = (uint64_t)(src_w - 2) * (uint64_t)(src_h - 2);
+		uint64_t npix = (uint64_t)mid_w * (uint64_t)mid_h;
 		if (npix < 1)
 			npix = 1;
 		unsigned mean = (unsigned)((sr + sg + sb) / (3 * npix));
@@ -749,9 +763,9 @@ int main(void)
 			int nrs = (int)((m * 256) / mr);
 			int ngs = (int)((m * 256) / mg);
 			int nbs = (int)((m * 256) / mb);
-			rs = clampi(nrs, 128, 512);
-			gs = clampi(ngs, 128, 512);
-			bs = clampi(nbs, 128, 512);
+			rs = clampi(nrs, 160, 360);
+			gs = clampi(ngs, 160, 360);
+			bs = clampi(nbs, 160, 360);
 
 			if (sfd >= 0) {
 				if (mean < 70) {
@@ -813,6 +827,7 @@ done:
 	free(raw8);
 	free(raw_copy);
 	free(snap);
+	free(rgb);
 	close(fd);
 	return 0;
 }

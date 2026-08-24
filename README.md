@@ -5,7 +5,7 @@ HDMI object detection on an [ARK Just a Jetson](https://arkelectron.com/product/
 Live camera HDMI uses **IMX219 analog-binned 1640×1232 RAW10** (`jaj-cam-preview`). SiMa’s ARM ISP has no `imx219.yaml` and its NV12 is not usable. The preview:
 
 - programs CSI DV-timings and captures RG10 at ~60 fps on a dedicated thread
-- bilinear-debayers packed RAW10 (groups start at byte 1; default RGGB; keys 1–4 switch Bayer phase), gray-world AWB, gamma 2.2, auto exposure
+- unpacks packed RAW10 (5-byte groups start at byte 1; pad bytes are not treated as pixels), 2×2 RGGB demosaic, a short horizontal blur, then scales to fit HDMI without cropping. Keys 1–4 switch Bayer phase.
 
 Override with `JAJ_EXPOSURE`, `JAJ_AGAIN`, `JAJ_BAYER=RG|BG|GR|GB`.
 
