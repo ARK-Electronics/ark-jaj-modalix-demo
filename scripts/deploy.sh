@@ -74,7 +74,7 @@ ssh_ "echo '$PASSWORD' | sudo -S bash -c '
 set -e
 install -d $REMOTE_OPT/bin $REMOTE_OPT/share/sima $REMOTE_OPT/share/media
 install -m 0755 $STAGE/bin/jaj-demo $REMOTE_OPT/bin/jaj-demo
-gcc -O2 -Wall -o $REMOTE_OPT/bin/jaj-cam-preview $STAGE/bin/jaj-cam-preview.c -lX11
+gcc -O2 -Wall -o $REMOTE_OPT/bin/jaj-cam-preview $STAGE/bin/jaj-cam-preview.c -lX11 -lm
 install -m 0755 $REMOTE_OPT/bin/jaj-cam-preview $REMOTE_OPT/bin/jaj-cam-preview
 install -m 0644 $STAGE/share/sima/* $REMOTE_OPT/share/sima/
 if [ -f $STAGE/share/media/loop.mp4 ]; then
