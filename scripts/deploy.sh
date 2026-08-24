@@ -62,7 +62,7 @@ echo "==> Video:  ${VIDEO_SRC:-"(none — camera-only until you drop an MP4 on t
 STAGE=/tmp/ark-jaj-demo-stage
 ssh_ "rm -rf $STAGE && mkdir -p $STAGE/share/sima $STAGE/share/media $STAGE/bin $STAGE/desktop $STAGE/systemd $STAGE/lightdm"
 
-scp_ "$REPO_DIR/bin/jaj-demo" "$REPO_DIR/bin/jaj-cam-preview.c" "$BOARD:$STAGE/bin/"
+scp_ "$REPO_DIR/bin/jaj-demo" "$REPO_DIR/bin/jaj-cam-preview.c" "$REPO_DIR/bin/jaj-yolo-overlay.py" "$BOARD:$STAGE/bin/"
 scp_ "$REPO_DIR/share/sima/"*.json "$REPO_DIR/share/sima/"*.names "$BOARD:$STAGE/share/sima/"
 scp_ "$ELF_SRC" "$BOARD:$STAGE/share/sima/yolo_v8n_stage1_mla.elf"
 [[ -n "$VIDEO_SRC" ]] && scp_ "$VIDEO_SRC" "$BOARD:$STAGE/share/media/loop.mp4"
@@ -74,6 +74,7 @@ ssh_ "echo '$PASSWORD' | sudo -S bash -c '
 set -e
 install -d $REMOTE_OPT/bin $REMOTE_OPT/share/sima $REMOTE_OPT/share/media
 install -m 0755 $STAGE/bin/jaj-demo $REMOTE_OPT/bin/jaj-demo
+install -m 0755 $STAGE/bin/jaj-yolo-overlay.py $REMOTE_OPT/bin/jaj-yolo-overlay.py
 export DEBIAN_FRONTEND=noninteractive
 if [ ! -f /usr/include/X11/extensions/XShm.h ]; then
   apt-get install -y libxext-dev >/dev/null
@@ -106,6 +107,8 @@ if [ \"$AUTOLOGIN\" = \"1\" ]; then
 fi
 command -v gst-inspect-1.0 >/dev/null
 gst-inspect-1.0 ximagesink >/dev/null 2>&1 || apt-get install -y gstreamer1.0-x gstreamer1.0-gtk3 xfce4-terminal >/dev/null
+gst-inspect-1.0 cairooverlay >/dev/null 2>&1 || apt-get install -y gstreamer1.0-plugins-good >/dev/null
+apt-get install -y python3-gi python3-gi-cairo python3-cairo gir1.2-gstreamer-1.0 gir1.2-gst-plugins-base-1.0 >/dev/null
 command -v wmctrl >/dev/null || apt-get install -y wmctrl >/dev/null
 echo INSTALLED
 ls -la $REMOTE_OPT/bin $REMOTE_OPT/share/sima $REMOTE_OPT/share/media /home/sima/Desktop

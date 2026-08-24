@@ -36,7 +36,7 @@ Usage: jaj-demo [mode]
 Environment:
   JAJ_DEMO_VIDEO   Path to an H.264 MP4 (default $MEDIA/loop.mp4)
   JAJ_DEMO_SINK     ximagesink | xvimagesink | gtksink | fbdevsink
-  JAJ_DEMO_OVERLAY  render (default, SiMa simaairender) | overlay2
+  JAJ_DEMO_SECONDS  Auto-stop overlay after N seconds (video-detect)
 EOF
 }
 
@@ -84,6 +84,7 @@ camera_present() {
 stop_demo() {
     killall gst-launch-1.0 2>/dev/null || true
     killall jaj-cam-preview 2>/dev/null || true
+    pkill -f jaj-yolo-overlay.py 2>/dev/null || true
     sleep 0.3
 }
 
@@ -169,10 +170,11 @@ run_gst() {
 run_video_detect() {
     require_models
     [[ -f "$VIDEO" ]] || die "no clip at $VIDEO — drop an H.264 MP4 there or set JAJ_DEMO_VIDEO"
-    local sink
-    sink="$(pick_sink)"
-    run_gst "YOLOv8n on $VIDEO → HDMI (video always on; MLA async)" \
-        "$(yolo_file_pipe "$sink")" 1
+    local py="$PREFIX/bin/jaj-yolo-overlay.py"
+    [[ -x "$py" ]] || die "missing $py — re-run scripts/deploy.sh"
+    banner
+    log "YOLOv8n MLA overlay on $VIDEO → HDMI ($py)"
+    exec python3 "$py"
 }
 
 run_camera_detect() {

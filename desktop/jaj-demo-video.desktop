@@ -2,7 +2,7 @@
 Type=Application
 Version=1.0
 Name=JAJ SiMa Video Detect
-Comment=Loop a clip through SiMa.ai YOLOv8n and show boxes on HDMI
+Comment=Loop a clip through SiMa.ai YOLOv8n MLA and draw boxes on HDMI
 Exec=xfce4-terminal --hide-menubar --title=JAJ-Demo-Video --command="/opt/ark-jaj-demo/bin/jaj-demo video-detect"
 Icon=video-display
 Terminal=false

@@ -6,3 +6,5 @@ share/media/*.hevc
 *.mpk
 .DS_Store
 *~
+__pycache__/
+*.pyc

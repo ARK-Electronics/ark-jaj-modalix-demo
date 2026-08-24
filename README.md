@@ -9,17 +9,15 @@ Live camera HDMI uses **IMX219 analog-binned 1640×1232 RAW10** (`jaj-cam-previe
 
 Override with `JAJ_EXPOSURE`, `JAJ_AGAIN`, `JAJ_BAYER=RG|BG|GR|GB`.
 
-The looping-clip path still reuses **SiMa.ai’s Palette GStreamer plugins and the YOLOv8n MLA ELF** from [`pipeline-multichannel`](https://github.com/SiMa-ai/pipeline-multichannel).
+The looping-clip path reuses **SiMa.ai’s Palette GStreamer plugins and the YOLOv8n MLA ELF** from [`pipeline-multichannel`](https://github.com/SiMa-ai/pipeline-multichannel). Detections are drawn on HDMI with cairooverlay (SiMa `overlay2` / `simaairender` reject or hang on this decoder’s caps).
 
 ```
-IMX219 ──► libcamera (Modalix ISP) ──► H.264 ──► simaaidecoder
-                                                      │
-                    ┌─────────────────────────────────┤
-                    ▼                                 ▼
-           simaaiprocesscvu                    overlay / render
-           simaaiprocessmla  ──► boxdecode ──►     │
-           (YOLOv8n ELF)                           ▼
-                                              HDMI (XFCE / ximagesink)
+loop.mp4 ──► simaaidecoder (NV12 1280×720)
+                 │
+                 ├── videoconvert ──► cairooverlay ──► HDMI (ximagesink)
+                 │                         ▲
+                 └── CVU ──► MLA YOLOv8n ──┘
+                            ──► boxdecode
 ```
 
 ## Hardware
@@ -74,7 +72,7 @@ If `SIMA_WORK` contains SiMa’s `videos-720p16/video01.mp4`, deploy copies that
 
 **Desktop (HDMI):** double-click **JAJ SiMa Demo**. A 1280×720 (then fullscreen) window should open. SiMa’s IPA prints `[ERROR] Uploaded calibration offsets successfully` — that line is a false alarm.
 
-That starts live IMX219 → SiMa YOLOv8n → bounding boxes on HDMI. **JAJ SiMa Video Detect** runs the same MLA pipeline on the looping clip.
+That starts the live IMX219 HDMI preview. **JAJ SiMa Video Detect** runs SiMa YOLOv8n on the looping clip and draws labeled boxes on HDMI.
 
 From SSH (once XFCE is on `:0`):
 
@@ -103,6 +101,8 @@ Out-of-box portal (16-ch + LLiMa): <https://docs.sima.ai/pages/overview/hello_si
 
 ```
 bin/jaj-demo                 HDMI launcher
+bin/jaj-yolo-overlay.py      SiMa YOLOv8n + cairo overlay on the looping clip
+bin/jaj-cam-preview.c        live IMX219 analog-bin preview
 share/sima/                  YOLOv8n JSON + coco.names (ELF installed by deploy)
 desktop/*.desktop            XFCE launchers
 systemd/jaj-demo.service     optional boot start
